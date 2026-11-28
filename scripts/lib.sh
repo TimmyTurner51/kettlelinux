@@ -30,14 +30,28 @@ enter_ns() {
     --mount-proc "$0" "$@"
 }
 
-# Namespace-local binfmt_misc entry so aarch64 binaries run via qemu (kernel >= 6.7); none needed
-# on an aarch64 build host (scripts/build-packages-remote.sh).
+# A binfmt_misc entry so aarch64 binaries run via qemu; none needed on an aarch64 build host
+# (scripts/build-packages-remote.sh).
+#
+# A system-wide entry is used when there is one: WSL registers qemu-aarch64 (update-binfmts),
+# so nothing has to be added. Otherwise one is registered, which needs binfmt_misc to be
+# mounted and writable. Mounting it here only works outside a user namespace: enter_ns's
+# --mount-proc replaces /proc, hiding the submount, and binfmt_misc cannot be mounted in a
+# user namespace. So when that fails the message says what to do rather than exiting with
+# a bare "permission denied" from a failing mount under set -e.
 register_binfmt() {
   [ "$(uname -m)" != aarch64 ] || return 0
-  [ -e /proc/sys/fs/binfmt_misc/register ] || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-  [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] && return 0
+  [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || return 0
+  if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+    mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+    [ -e /proc/sys/fs/binfmt_misc/register ] || die "no binfmt_misc: mount it as root first
+  (mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc), install qemu-user-binfmt,
+  or, already root, skip the namespace with KETTLE_IN_NS=1"
+  fi
   printf ':qemu-aarch64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xb7\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:%s:FC' \
-    "$QEMU" >/proc/sys/fs/binfmt_misc/register
+    "$QEMU" >/proc/sys/fs/binfmt_misc/register ||
+    die "cannot register qemu-aarch64 in binfmt_misc (read-only: binfmt_misc entries are
+  per-namespace here). Already root? set KETTLE_IN_NS=1"
 }
 
 # Skeleton + API filesystems for a chroot at $1.
@@ -46,9 +60,14 @@ chroot_mount() {
   install -d -m 0755 "$r"/{dev,run,etc/pacman.d,var/lib/pacman,var/log,var/cache/pacman/pkg}
   install -d -m 0555 "$r"/{proc,sys}
   install -d -m 1777 "$r/tmp"
+  # rslave: chroot_umount's lazy unmounts must not propagate back. With KETTLE_IN_NS=1 these
+  # binds are made in the host's shared mount namespace, where unmounting them also took the
+  # host's /dev/pts and /sys submounts away (WSL then could not start any process).
   mount --rbind /dev "$r/dev"
+  mount --make-rslave "$r/dev"
   mount -t proc proc "$r/proc"
   mount --rbind /sys "$r/sys"
+  mount --make-rslave "$r/sys"
   mount -t tmpfs tmpfs "$r/run"
   # /tmp on disk, not tmpfs: the build machine's RAM is shared with its own small tmpfs /tmp,
   # and rauc convert unpacks the whole rootfs.img (~17 GB) into the tools chroot's /tmp.

@@ -190,6 +190,8 @@ log "applying overlays: common, $VARIANT"
 cp -a --no-preserve=ownership "$ROOT/device/common/overlay/." "$RFS/"
 cp -a --no-preserve=ownership "$DEVICE/overlay/." "$RFS/"
 chmod 0750 "$RFS/etc/sudoers.d"; chmod 0440 "$RFS"/etc/sudoers.d/*
+# NetworkManager ignores a profile that others can read (git keeps only 0644/0755)
+find "$RFS/usr/lib/NetworkManager/system-connections" -type f -exec chmod 0600 {} + 2>/dev/null || true
 # the device's settings, for scripts on the device (kettle_device.py, or sourced from shell)
 { echo "# device/$VARIANT/device.conf, installed by scripts/build-image.sh"
   echo "DEVICE=$VARIANT"
@@ -302,6 +304,14 @@ systemctl enable kettle-crashd >/dev/null 2>&1
 # kettle-ledd: the stick lights (Device Settings' Lights tab), in Game Mode and Desktop Mode
 # (not where the device's packages.txt leaves kettle-leds out: no stick lights)
 [ ! -e /usr/lib/systemd/system/kettle-ledd.service ] || systemctl enable kettle-ledd >/dev/null 2>&1
+# kettle-usb-agent: a serial console (/dev/ttyGS0) and a DHCP-serving network link (usb0) on
+# the USB-C port, so a device can be driven with no button presses and no Wi-Fi. Only devices
+# whose overlay ships the unit get it (nx729j today); the getty is enabled alongside it and is
+# ordered after the gadget by that unit's own drop-in.
+if [ -e /usr/lib/systemd/system/kettle-usb-agent.service ]; then
+    systemctl enable kettle-usb-agent >/dev/null 2>&1
+    systemctl enable serial-getty@ttyGS0.service >/dev/null 2>&1
+fi
 # Remora (Game Mode plugins); its unit keeps Decky Loader's name, which plugins expect
 systemctl enable plugin_loader >/dev/null 2>&1
 systemctl --global enable steamos-manager.service kettle-steam-bootstrap.service \
@@ -545,9 +555,18 @@ fi
 
 # ---------------------------------------------------------------- disk image
 log "disk image"
-fat() {  # name, size MiB, label, dir, sectors per cluster (default: mkfs.vfat's choice)
+# FAT_SECTOR_SIZE (device.conf): an image written straight to a disk with larger sectors (the
+# NX729J's UFS, 4096) needs FAT made with them: Linux won't mount a FAT whose sectors are smaller
+# than the device's. Clusters keep their byte size, and a volume with too few of them for FAT32
+# (fewer than 65525, as the 64 MiB efi partitions get with 4 KiB clusters) is FAT16.
+fat() {  # name, size MiB, label, dir, sectors per cluster at 512 bytes (default: mkfs.vfat's choice)
+  local bps=${FAT_SECTOR_SIZE:-512} spc=${5:-} bits=32
   rm -f "$WORK/$1.fat"
-  mkfs.vfat -F 32 ${5:+-s $5} -n "$3" -i "$(volid)" -C "$WORK/$1.fat" $(($2 * 1024)) >/dev/null
+  if [ "$bps" != 512 ]; then
+    spc=$(( ${spc:-$((bps / 512))} * 512 / bps )); [ "$spc" -ge 1 ] || spc=1
+    [ $(( $2 * 1048576 / (bps * spc) )) -ge 65525 ] || bits=16
+  fi
+  mkfs.vfat -F $bits -S $bps ${spc:+-s $spc} -n "$3" -i "$(volid)" -C "$WORK/$1.fat" $(($2 * 1024)) >/dev/null
   if [ -n "$4" ] && [ -n "$(ls -A "$4")" ]; then mcopy -s -i "$WORK/$1.fat" "$4"/* ::/; fi
 }
 # The esp as the SD card images that the ROCKNIX ABL boots (ROCKNIX, ArmadaOS) have it: FAT32

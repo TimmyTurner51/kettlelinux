@@ -133,10 +133,12 @@ for name in "${order[@]}"; do
     fi
   done
   for p in "$CHROOT/build/$name"/.out/*.pkg.tar.zst; do
+    # repo-add before the copy: its -R deletes the file of the entry it replaces, which for a
+    # rebuild of the same version has this file's name
+    repo-add -q -R "$LOCAL_REPO/kettle.db.tar.zst" "$p"
     cp "$p" "$LOCAL_REPO/"
     # a rebuild keeps its version: drop pacman's cached copy of the old build
     rm -f "$PKG_CACHE/$(basename "$p")"
-    repo-add -q -R "$LOCAL_REPO/kettle.db.tar.zst" "$LOCAL_REPO/$(basename "$p")"
     log "added $(basename "$p")"
   done
   mkdir -p "$ROOT/out/repo/.source"

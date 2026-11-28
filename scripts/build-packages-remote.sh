@@ -71,10 +71,12 @@ if [ -n "$pkgs" ]; then
   rsync -a -e "${SSH[*]}" $(printf "$HOST:$DIR/out/repo/aarch64/%s " $pkgs) "$in/"
   lock "$ROOT/out/repo.lock"
   for f in $pkgs; do
+    # repo-add before the copy: its -R deletes the file of the entry it replaces, which for a
+    # rebuild of the same version has this file's name
+    repo-add -q -R "$LOCAL_REPO/kettle.db.tar.zst" "$in/$f"
     mv "$in/$f" "$LOCAL_REPO/"
     # a rebuild keeps its version: drop pacman's cached copy of the old build
     rm -f "$PKG_CACHE/$f"
-    repo-add -q -R "$LOCAL_REPO/kettle.db.tar.zst" "$LOCAL_REPO/$f"
     log "added $f"
   done
   rmdir "$in"

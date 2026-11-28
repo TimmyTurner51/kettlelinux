@@ -3,6 +3,9 @@
 #   /boot/Image + dtbs, /usr/lib/modules/<release>, a new initramfs (/boot/initramfs-linux.img)
 # The slot's GRUB already boots /boot/Image; \KERNEL and extlinux on the SD card's esp are
 # rebuilt too (kettle-boot-legacy). The previous kernel stays as /boot/Image.prev.
+# On a device whose bootloader reads the KETTLE ESP instead (Mu: /esp/kettle/Image with
+# cmdline.txt and initramfs.img), /boot/Image never boots, so the ESP copy is updated too;
+# otherwise the reboot silently comes back on the previous kernel.
 #
 # The system image is read-only (docs/UPDATES.md): this makes the running slot writable
 # (holo-readonly disable), and it stays so until `sudo holo-readonly enable`. The next system
@@ -32,6 +35,18 @@ ssh -t "$HOST" "sudo bash -euc '
   chown -R root:root /boot
   sync
   mv /boot/initramfs-linux.img.new /boot/initramfs-linux.img && mv /boot/Image.new /boot/Image
+  if [ -e /esp/kettle/Image ]; then
+    cp -f /esp/kettle/Image /esp/kettle/Image.prev
+    cp -f /boot/Image /esp/kettle/Image.new && mv -f /esp/kettle/Image.new /esp/kettle/Image
+    cp -f /boot/initramfs-linux.img /esp/kettle/initramfs.img.new \
+      && mv -f /esp/kettle/initramfs.img.new /esp/kettle/initramfs.img
+    if [ -e /esp/kettle/init.img ]; then
+      cp -f /boot/initramfs-linux.img /esp/kettle/init.img.new \
+        && mv -f /esp/kettle/init.img.new /esp/kettle/init.img
+    fi
+    sync
+    echo \"kettle esp: /esp/kettle/Image + initramfs.img updated (previous: Image.prev)\"
+  fi
   kettle-boot-legacy \$(holo-bootconf this-image)
   sync; rm -rf spk kettle-kernel.tar
   echo \"installed $REL in slot \$(holo-bootconf this-image) (previous: /boot/Image.prev) - reboot to use it\"

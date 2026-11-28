@@ -19,7 +19,10 @@ fi
 kernel_flavour "${KERNEL_FLAVOUR:-qcom}"
 # Merged in order over base.config; the qcom kernel serves every Qualcomm device, so each SoC
 # adds its own. A flavour's kernel.conf sets its own FRAGMENTS.
-FRAGMENTS=(steamos.config qcom.config sm8250.config sm8750.config)
+# usb-agent.config is last so it can turn on individual gadget functions (CDC-ACM)
+# without fighting the SoC fragment's choices; it also re-asserts the already-set
+# gadget symbols, which build-kernel.sh verifies survive olddefconfig.
+FRAGMENTS=(steamos.config qcom.config sm8250.config sm8750.config usb-agent.config)
 source "$KDIR/kernel.conf"
 
 CACHE="$ROOT/cache"
@@ -65,7 +68,12 @@ prepare() {
     done
   done
   log "applied $n patches"
+}
 
+# kernel/dts/qcom/*.dts into the build tree, with a dtb- Makefile entry each. Called by prepare
+# and again by build: the tree is only extracted once, so without the second call an edit under
+# kernel/dts would silently keep building the previous DTB.
+install_dts() {
   [ -d "$KDIR/dts" ] || return 0
   log "installing device trees"
   cp -r "$KDIR"/dts/. "$KSRC/arch/arm64/boot/dts/"
@@ -120,6 +128,7 @@ dtc_check() {
 
 build() {
   [ -f "$KSRC/.config" ] || config
+  install_dts
   local targets=(Image modules)
   [ -z "$(our_dts)" ] || targets+=(dtbs)
   log "building ${targets[*]} ($KFLAVOUR, $JOBS jobs)"
