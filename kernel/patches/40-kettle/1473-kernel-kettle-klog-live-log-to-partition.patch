@@ -1,0 +1,236 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] kernel: kettle_klog, copy the printk ring to a partition live
+
+pstore_blk resolves its device exactly once, at late_initcall, and gives up
+for good when the UFS disk is not there yet. It also needs pstore's single
+backend slot, which ramoops holds for early-crash capture. A boot that
+stalls without panicking therefore leaves nothing on flash.
+
+kettle_klog=<PARTUUID> starts a kthread at core_initcall that polls for the
+partition, then appends every printk record from the oldest one still in the
+ring and syncs about once per second, with no crash or reset needed. If
+/init has not started after kettle_klog_stall= seconds (default 120) it logs
+every task stack and CPU backtrace once, so the flash copy names the wait.
+Unset leaves boot unchanged.
+
+---
+--- a/kernel/Makefile	2026-11-22 17:08:24.659092245 -0600
++++ b/kernel/Makefile	2026-11-22 17:08:24.663092244 -0600
+@@ -207,3 +207,5 @@
+ 	$(call filechk,kheaders_md5sum)
+ 
+ clean-files := kheaders.md5 kheaders-srclist kheaders-objlist
++
++obj-y += kettle_klog.o
+--- a/kernel/kettle_klog.c	1969-12-31 18:00:00.000000000 -0600
++++ b/kernel/kettle_klog.c	1969-12-31 18:00:00.000000000 -0600
+@@ -0,0 +1,209 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kettle_klog: copy the printk ring to a raw partition while the system runs.
++ *
++ * kettle_klog=<PARTUUID> starts a kthread that waits for that partition, then
++ * appends every printk record to it and syncs about once per second. Unlike
++ * pstore it needs no crash, no reset and no backend slot, so it coexists with
++ * ramoops and keeps the log on flash when boot stalls without panicking.
++ *
++ * If /init has still not been started kettle_klog_stall= seconds after boot,
++ * every task's stack and every CPU's backtrace are logged once, so the copy
++ * on flash names what kernel_init is waiting for.
++ *
++ * Layout: struct klog_hdr in the first 4 KiB, text from offset 4096. The
++ * header is rewritten after each data write, so text_bytes never covers
++ * stale text from an earlier boot.
++ */
++#define pr_fmt(fmt) "kettle-klog: " fmt
++
++#include <linux/blkdev.h>
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kmsg_dump.h>
++#include <linux/kthread.h>
++#include <linux/nmi.h>
++#include <linux/random.h>
++#include <linux/sched/debug.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/timekeeping.h>
++
++#define KLOG_MAGIC	"KETTLKLG"
++#define KLOG_VERSION	1
++#define KLOG_HDR	4096
++#define KLOG_LINE	1024
++#define KLOG_CHUNK	(256 * 1024)
++#define KLOG_POLL_MS	250
++#define KLOG_SYNC_MS	1000
++
++struct klog_hdr {
++	char	magic[8];
++	__le32	version;
++	__le32	boot_id;
++	__le64	text_bytes;
++	__le64	next_seq;
++	__le64	uptime_ns;
++	__le64	flushes;
++	__le64	waited_ms;
++	__le64	partition_bytes;
++	__le32	full;
++	__le32	stall_dumped;
++};
++
++static char klog_uuid[PARTITION_META_INFO_UUIDLTH];
++static unsigned int klog_stall_secs = 120;
++
++static int __init klog_setup(char *s)
++{
++	strscpy(klog_uuid, s, sizeof(klog_uuid));
++	return 1;
++}
++__setup("kettle_klog=", klog_setup);
++
++static int __init klog_stall_setup(char *s)
++{
++	return kstrtouint(s, 0, &klog_stall_secs) == 0;
++}
++__setup("kettle_klog_stall=", klog_stall_setup);
++
++static int klog_match(struct device *dev, const void *uuid)
++{
++	struct block_device *bdev = dev_to_bdev(dev);
++
++	return bdev->bd_meta_info && !strcasecmp(bdev->bd_meta_info->uuid, uuid);
++}
++
++static dev_t klog_find(void)
++{
++	struct device *dev;
++	dev_t devt;
++
++	/* The thread starts at core_initcall; block_class registers at subsys_initcall. */
++	if (!class_is_registered(&block_class))
++		return 0;
++	dev = class_find_device(&block_class, NULL, klog_uuid, klog_match);
++	if (!dev)
++		return 0;
++	devt = dev->devt;
++	put_device(dev);
++	return devt;
++}
++
++/* Logged once, into the ring that is being copied, so it reaches flash too. */
++static bool klog_check_stall(void)
++{
++	if (!klog_stall_secs || system_state >= SYSTEM_RUNNING ||
++	    ktime_get_boottime_seconds() < klog_stall_secs)
++		return false;
++	pr_emerg("/init not started after %us of uptime, dumping all tasks\n",
++		 klog_stall_secs);
++	show_state_filter(0);
++	trigger_all_cpu_backtrace();
++	pr_emerg("end of stall dump\n");
++	return true;
++}
++
++static int klog_thread(void *unused)
++{
++	struct kmsg_dump_iter iter = { .cur_seq = 0 };
++	unsigned long waited = 0, since_sync = 0;
++	loff_t size, pos = KLOG_HDR, hpos;
++	bool stall_dumped = false, full = false;
++	struct klog_hdr *hdr;
++	u64 flushes = 0;
++	struct file *f;
++	char *buf;
++	dev_t devt;
++
++	while (!(devt = klog_find())) {
++		if (!waited)
++			pr_info("waiting for PARTUUID %s\n", klog_uuid);
++		if (!stall_dumped)
++			stall_dumped = klog_check_stall();
++		msleep(KLOG_POLL_MS);
++		waited += KLOG_POLL_MS;
++	}
++
++	f = bdev_file_open_by_dev(devt, BLK_OPEN_READ | BLK_OPEN_WRITE, NULL, NULL);
++	if (IS_ERR(f)) {
++		pr_err("cannot open %u:%u: %ld\n", MAJOR(devt), MINOR(devt), PTR_ERR(f));
++		return 0;
++	}
++	size = bdev_nr_bytes(file_bdev(f));
++	pr_info("attached %u:%u (%lld bytes) after waiting %lu ms\n",
++		MAJOR(devt), MINOR(devt), size, waited);
++
++	buf = kmalloc(KLOG_CHUNK, GFP_KERNEL);
++	hdr = kzalloc(KLOG_HDR, GFP_KERNEL);
++	if (!buf || !hdr) {
++		pr_err("out of memory\n");
++		return 0;
++	}
++	memcpy(hdr->magic, KLOG_MAGIC, sizeof(hdr->magic));
++	hdr->version = cpu_to_le32(KLOG_VERSION);
++	hdr->boot_id = cpu_to_le32(get_random_u32());
++	hdr->waited_ms = cpu_to_le64(waited);
++	hdr->partition_bytes = cpu_to_le64(size);
++
++	for (;;) {
++		size_t used = 0, len;
++		bool more = false;
++
++		if (!stall_dumped)
++			stall_dumped = klog_check_stall();
++
++		while (!full && used + KLOG_LINE <= KLOG_CHUNK) {
++			if (!kmsg_dump_get_line(&iter, false, buf + used, KLOG_LINE, &len))
++				break;
++			used += len;
++		}
++		more = used + KLOG_LINE > KLOG_CHUNK;
++
++		if (used) {
++			if (pos + used > size) {
++				used = size - pos;
++				full = true;
++			}
++			if (used) {
++				loff_t p = pos;
++				ssize_t n = kernel_write(f, buf, used, &p);
++
++				if (n > 0)
++					pos += n;
++			}
++		}
++
++		since_sync += more ? 0 : KLOG_SYNC_MS;
++		if (used || !flushes || since_sync >= 10 * KLOG_SYNC_MS) {
++			hdr->text_bytes = cpu_to_le64(pos - KLOG_HDR);
++			hdr->next_seq = cpu_to_le64(iter.cur_seq);
++			hdr->uptime_ns = cpu_to_le64(ktime_get_boottime_ns());
++			hdr->flushes = cpu_to_le64(++flushes);
++			hdr->full = cpu_to_le32(full);
++			hdr->stall_dumped = cpu_to_le32(stall_dumped);
++			hpos = 0;
++			kernel_write(f, hdr, KLOG_HDR, &hpos);
++			vfs_fsync(f, 0);
++			since_sync = 0;
++		}
++
++		if (!more)
++			msleep(KLOG_SYNC_MS);
++	}
++	return 0;
++}
++
++static int __init klog_init(void)
++{
++	struct task_struct *t;
++
++	if (!klog_uuid[0])
++		return 0;
++	t = kthread_run(klog_thread, NULL, "kettle-klog");
++	if (IS_ERR(t))
++		pr_err("cannot start: %ld\n", PTR_ERR(t));
++	return 0;
++}
++core_initcall(klog_init);

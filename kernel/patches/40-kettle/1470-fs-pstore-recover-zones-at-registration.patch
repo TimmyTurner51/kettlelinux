@@ -1,0 +1,40 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] fs/pstore: recover zones at registration so writes reach flash
+
+psz_recovery() is only called from psz_pstore_read(), which needs a mounted
+pstorefs. Until it runs cxt->recovered stays 0, so psz_zone_write() only marks
+the zone dirty and psz_flush_all_dirty_zones() returns -EBUSY: every console
+write stays in RAM and the backing store is never touched. That is fine for a
+crash recorder only if userspace gets far enough to mount pstore, which a
+machine hanging early in boot never does.
+
+Recover at registration instead. psz_recovery() is idempotent and treats a
+blank or corrupt zone as "no data" (psz_recover_zone() returns 0 on a bad
+signature), so a partition that was never written still becomes writable and
+the first post-registration flush writes the whole buffered ring.
+
+---
+ fs/pstore/zone.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+--- a/fs/pstore/zone.c
++++ b/fs/pstore/zone.c
+@@ -1408,6 +1408,18 @@
+ 	}
+ 	pr_cont("\n");
+ 
++	/*
++	 * Recover now, and set ->recovered, so that writes reach the backing store
++	 * immediately. psz_recovery() is otherwise only reached from
++	 * psz_pstore_read(), i.e. once userspace mounts and reads pstorefs; until
++	 * then psz_zone_write() buffers into RAM and psz_flush_all_dirty_zones()
++	 * refuses with -EBUSY. A kernel that dies before userspace could therefore
++	 * never record why. A blank or corrupt zone is not an error here:
++	 * psz_recover_zone() treats a bad signature as "no data", so a partition
++	 * that has never been written still becomes writable.
++	 */
++	psz_recovery(cxt);
++
+ 	err = pstore_register(&cxt->pstore);
+ 	if (err) {
+ 		pr_err("registering with pstore failed\n");
