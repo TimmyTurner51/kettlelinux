@@ -251,3 +251,10 @@ kettle-steam-api
 # "Lepton (Kettle)" compatibility tool, on the Android image of Steam's own Lepton (app
 # 3029110); pulls in rootless podman and Valve's Android Mesa. Only runs for games set to it.
 kettle-lepton
+
+# Forza Horizon 4/5 on Proton (build by us, packages/kettle-proton-fh6): a selectable "Kettle FH6"
+# compatibility tool assembled from Steam's Proton 11 (ARM64) plus the fh6 FEX build, with the
+# Adreno 740 tunables Forza needs in user_settings.py.  The image carries only the 4 MiB FEX DLL;
+# the tool is cloned per user on first boot and set as the default for every app once, so
+# reselecting another Proton in Steam's UI is always possible.
+kettle-proton-fh6
