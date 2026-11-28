@@ -1,0 +1,86 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/msm: rate limit devcoredumps taken from the fault handler
+
+A translation fault that the SMMU answers with zeroes does not hang the GPU,
+but it still passes the ARM_SMMU_FSR_SS test and takes a full devcoredump.
+One shader reading a null descriptor produces those per draw: on the NX729J,
+Forza Horizon 5 emitted 15 faults in 61 seconds, 6 of them captured, each
+stalling the SMMU for a crashstate capture and making kettle-crashd write
+(and announce) a fresh GPU crash report.  The ring was healthy throughout
+(rbbm-status 0x0, retired fence == last fence, no reset).
+
+Keep the first dump of a storm and rate limit the rest to one per
+fault_dump_period_ms (default 10 minutes, 0 restores the old behaviour).
+A real hang is unaffected: it is dumped from the recover path, which does
+not go through this function.
+
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/adreno-smmu-priv.h>
+ #include <linux/clk.h>
++#include <linux/jiffies.h>
+ #include <linux/devfreq.h>
+ #include <linux/interconnect.h>
+ #include <linux/pm_opp.h>
+@@ -260,6 +261,15 @@
+ 
+ 	struct msm_gpu_state *crashstate;
+ 
++	/**
++	 * @last_fault_dump: jiffies when the SMMU fault handler last took a
++	 * devcoredump.  Non-hanging translation faults (a shader reading a
++	 * null descriptor, say) arrive in storms and every capture stalls the
++	 * SMMU and allocates several megabytes, so they are rate limited.
++	 */
++	unsigned long last_fault_dump;
++	unsigned long fault_dumps_suppressed;
++
+ 
+ 	/* True if the hardware supports expanded apriv (a650 and newer) */
+ 	bool hw_apriv;
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -590,6 +590,20 @@
+ 	msm_gpu_retire(gpu);
+ }
+ 
++/*
++ * Faults that do not hang the ring come in storms: a single shader reading a
++ * null descriptor produces one per draw, all of them translations that the
++ * SMMU answers with zeroes.  Capturing a devcoredump for each one stalls the
++ * SMMU, allocates several megabytes and makes userspace announce a GPU crash
++ * every few seconds.  Keep the first dump and rate limit the rest; a real
++ * hang still gets its own dump from the recover path.
++ * Set to 0 to dump on every fault (previous behaviour).
++ */
++static unsigned int fault_dump_period_ms = 600000;
++module_param_named(fault_dump_period_ms, fault_dump_period_ms, uint, 0600);
++MODULE_PARM_DESC(fault_dump_period_ms,
++	"Minimum interval between devcoredumps taken from the GPU fault handler, in ms (0 = every fault)");
++
+ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info)
+ {
+ 	struct msm_gem_submit *submit;
+@@ -599,6 +613,20 @@
+ 
+ 	mutex_lock(&gpu->lock);
+ 
++	if (fault_dump_period_ms && gpu->last_fault_dump &&
++	    time_before(jiffies, gpu->last_fault_dump +
++			msecs_to_jiffies(fault_dump_period_ms))) {
++		/* Same storm, no new information: log it, do not dump again. */
++		if (!(gpu->fault_dumps_suppressed++ % 1000))
++			dev_info(&gpu->pdev->dev,
++				 "suppressing GPU fault dump (iova=0x%lx, %lu since last dump)\n",
++				 fault_info ? fault_info->iova : 0,
++				 gpu->fault_dumps_suppressed);
++		goto resume_smmu;
++	}
++
++	gpu->last_fault_dump = jiffies;
++
+ 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
+ 	if (submit && submit->fault_dumped)
+ 		goto resume_smmu;

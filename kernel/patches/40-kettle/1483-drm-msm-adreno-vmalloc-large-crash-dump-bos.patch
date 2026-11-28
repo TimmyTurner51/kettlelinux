@@ -1,0 +1,59 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/msm: vmalloc large buffers copied into a crash dump
+
+msm_gpu_crashstate_get_bo() copies each dump-flagged BO with
+kvmalloc(size, GFP_KERNEL).  kvmalloc() offers the buddy allocator the whole
+size before falling back to vmalloc, so an 8 MiB shader BO asks for order 11
+and trips alloc_order_allowed()'s warning for every crash dump on this device:
+
+  WARNING: mm/page_alloc.c:5340 at __alloc_frozen_pages_noprof+0x2b4/0x410
+  CPU: 0 UID: 0 PID: 212 Comm: irq/47-arm-smmu Tainted: G S
+  Call trace:
+   __alloc_frozen_pages_noprof
+   alloc_pages_mpol
+   alloc_frozen_pages_noprof
+   ___kmalloc_large_node
+   __kmalloc_large_node_noprof
+   __kmalloc_noprof
+   msm_gpu_crashstate_capture+0x248/0x568
+   msm_gpu_fault_crashstate_capture+0x15c/0x238
+   adreno_fault_handler
+   a6xx_fault_handler
+   msm_gpu_fault_handler
+   report_iommu_fault
+   arm_smmu_context_fault
+
+Patch 1482 fixed the same pattern in a6xx_gpu_state.c but missed this second
+site.  A crash dump is not a hot path, so route anything above the largest
+kmalloc order straight to vzalloc(); kvfree() takes either kind of pointer.
+
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -15,6 +15,7 @@
+ 
+ #include <linux/string_helpers.h>
+ #include <linux/devcoredump.h>
++#include <linux/vmalloc.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/mm.h>
+ #include <linux/utsname.h>
+@@ -237,7 +238,18 @@
+ 	if (full) {
+ 		void *ptr;
+ 
+-		state_bo->data = kvmalloc(size, GFP_KERNEL);
++		/*
++		 * kvmalloc() still hands the whole size to the buddy allocator
++		 * first, and anything above MAX_PAGE_ORDER trips the
++		 * order > MAX_PAGE_ORDER warning in alloc_order_allowed()
++		 * before the vmalloc fallback.  Shader and descriptor BOs are
++		 * multi-megabyte, so go straight to vmalloc: a crash dump is
++		 * not a hot path.
++		 */
++		if (size > (PAGE_SIZE << MAX_PAGE_ORDER))
++			state_bo->data = vzalloc(size);
++		else
++			state_bo->data = kvmalloc(size, GFP_KERNEL);
+ 		if (!state_bo->data)
+ 			goto out;
+ 

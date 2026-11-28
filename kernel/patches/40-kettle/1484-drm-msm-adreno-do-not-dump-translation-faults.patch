@@ -1,0 +1,67 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/msm/adreno: do not devcoredump translation faults by default
+
+The fault handler takes a devcoredump whenever FSR.SS is set.  On SM8550 that
+includes ordinary translation faults taken while stall-on-fault is off, which
+the SMMU answers with zeroes without stalling the ring: Forza Horizon 5 (via
+vkd3d-proton and Turnip's sparse/null tile handling) produces them steadily,
+all at iova 0x0/0x2d80/0x2dc0 with source=UCHE and rbbm-status 0x0.
+
+Each capture copies every dump-flagged BO, so it stalls the SMMU for a
+multi-megabyte memcpy in the middle of a frame.  Patch 1481 rate limited that
+storm to one dump per window, but the one dump still lands during play and
+userspace still announces a GPU crash for a GPU that never stopped.
+
+Decide from the fault type instead: a translation fault is logged as before
+but not dumped unless fault_dump_translation=1.  Permission and external
+faults still dump, as does any fault that follows a real hang -- the recover
+path in msm_gpu.c calls msm_gpu_crashstate_capture() directly and is
+unaffected by this change.
+
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -28,6 +28,13 @@
+ 
+ static bool zap_available = true;
+ 
++static bool fault_dump_translation;
++MODULE_PARM_DESC(fault_dump_translation,
++	"Dump a devcoredump for a translation fault (default 0: log it only; "
++	"with stall-on-fault off the SMMU answers such reads with zeroes and the "
++	"ring keeps running)");
++module_param(fault_dump_translation, bool, 0600);
++
+ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+ 		u32 pasid)
+ {
+@@ -288,8 +295,7 @@
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+ 	struct msm_mmu *mmu = to_msm_vm(gpu->vm)->mmu;
+ 	const char *type = "UNKNOWN";
+-	bool do_devcoredump = info && (info->fsr & ARM_SMMU_FSR_SS) &&
+-		!READ_ONCE(gpu->crashstate);
++	bool do_devcoredump;
+ 	unsigned long irq_flags;
+ 
+ 	/*
+@@ -331,6 +337,20 @@
+ 			type, block,
+ 			scratch[0], scratch[1], scratch[2], scratch[3]);
+ 
++	/*
++	 * A translation fault taken with stall-on-fault disabled is answered
++	 * with zeroes by the SMMU and the transaction is retired, so the ring
++	 * keeps running: it is a shader reading a null or sparse descriptor,
++	 * not a hang.  Capturing a crashstate for it stalls the SMMU for
++	 * several megabytes of memcpy and is what userspace reports as a GPU
++	 * crash, so it is logged but not dumped unless asked for.  A real
++	 * fault that wedges the ring still gets its dump from the recover
++	 * path in msm_gpu.c.
++	 */
++	do_devcoredump = (info->fsr & ARM_SMMU_FSR_SS) &&
++		!READ_ONCE(gpu->crashstate) &&
++		(fault_dump_translation || !(info->fsr & ARM_SMMU_FSR_TF));
++
+ 	if (do_devcoredump) {
+ 		struct msm_gpu_fault_info fault_info = {};
+ 

@@ -1,0 +1,47 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/msm/adreno: vmalloc large crash-dump blocks
+
+a6xx_get_shaders() and a6xx_get_clusters() ask for multi-megabyte blocks
+(a shader block is up to 8 MiB on a7xx), which kvzalloc first offers to the
+buddy allocator as an order-11 allocation.  alloc_order_allowed() rejects
+orders above MAX_PAGE_ORDER with WARN_ON_ONCE_GFP(), so every crash on this
+device tainted the kernel with
+
+  WARNING: mm/page_alloc.c:5340 at __alloc_frozen_pages_noprof+0x2b4/0x410
+  irq/47-arm-smmu
+
+before kvzalloc fell back to vmalloc.  Go straight to vmalloc for blocks
+above the largest legal kmalloc order.
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu_state.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu_state.c
+@@ -2,6 +2,7 @@
+ /* Copyright (c) 2018-2019 The Linux Foundation. All rights reserved. */
+ 
+ #include <linux/ascii85.h>
++#include <linux/vmalloc.h>
+ #include "msm_gem.h"
+ #include "a6xx_gpu.h"
+ #include "a6xx_gmu.h"
+@@ -103,8 +104,19 @@
+ 
+ static void *state_kcalloc(struct a6xx_gpu_state *a6xx_state, int nr, size_t objsize)
+ {
+-	struct a6xx_state_memobj *obj =
+-		kvzalloc((nr * objsize) + sizeof(*obj), GFP_KERNEL);
++	struct a6xx_state_memobj *obj;
++	size_t size = (nr * objsize) + sizeof(*obj);
++
++	/*
++	 * The shader and cluster blocks are multi-megabyte.  Handing that to the
++	 * buddy allocator only trips the order > MAX_PAGE_ORDER warning in
++	 * alloc_order_allowed() before kvzalloc falls back to vmalloc, so go
++	 * straight to vmalloc: a crash dump is not a hot path.
++	 */
++	if (size > (PAGE_SIZE << MAX_PAGE_ORDER))
++		obj = vzalloc(size);
++	else
++		obj = kvzalloc(size, GFP_KERNEL);
+ 
+ 	if (!obj)
+ 		return NULL;
