@@ -20,8 +20,9 @@ import subprocess
 import sys
 import tempfile
 
-EDL = '/root/work/edl/edl.py'
-LOADER = '/mnt/f/nx729j-edl/nx729j-edl/fw/firehose.elf'
+# EDL is the edl.py command line, so a wrapper path or "python3 /path/edl.py" both work.
+EDL = os.environ.get('EDL', 'edl.py')
+LOADER = os.environ.get('LOADER', '')
 PARTITION = 'KETTLE'
 LUN = 0
 
@@ -46,7 +47,7 @@ def run(cmd, timeout):
 
 def read_partition(loader, image_path):
     log('=== reading %s (one session)' % PARTITION)
-    cmd = ['python3', EDL, 'r', PARTITION, image_path,
+    cmd = EDL.split() + ['r', PARTITION, image_path,
            '--lun=%d' % LUN, '--memory=ufs', '--loader=' + loader]
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -207,15 +208,16 @@ def find_zones(blob):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--loader', default=LOADER)
+    ap.add_argument('--loader', default=LOADER,
+                    help='the Firehose loader (default $LOADER)')
+    ap.add_argument('--dest', default=os.getcwd(), help='where to put the files (default .)')
     ap.add_argument('--keep-image', action='store_true')
     args = ap.parse_args()
+    if not args.loader:
+        ap.error('set LOADER or pass --loader: the firehose.elf from the stock EDL package')
 
-    image = '/root/work/esp-capture.bin'
-    dest = '/root/work'
-    for stale in (image,):
-        if os.path.exists(stale):
-            os.remove(stale)
+    dest = args.dest
+    image = os.path.join(tempfile.mkdtemp(), 'esp-capture.bin')
 
     try:
         ok = read_partition(args.loader, image)
