@@ -1,0 +1,38 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/panel: rm692h0: send all DSC slices in one packet
+
+The BOE BF068 / Raydium RM692H0 node in this device's stock DTBO sets
+qcom,mdss-dsc-slice-per-pkt = 2 with slice-width 558 and slice-height 20:
+one DSI packet carries both slices, i.e. one full 1116-pixel line.
+
+msm only packetises that way when MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT is
+set in the panel's mode_flags; otherwise dsc_slice_per_pkt is 1, each line
+goes out as two 558-byte packets (WC 559 instead of 1117) and
+PKT_PER_LINE is programmed for two packets, which does not match the
+panel's DSC receiver.
+
+---
+ drivers/gpu/drm/panel/panel-raydium-rm692h0.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+--- a/drivers/gpu/drm/panel/panel-raydium-rm692h0.c
++++ b/drivers/gpu/drm/panel/panel-raydium-rm692h0.c
+@@ -433,8 +433,17 @@
+ 
+ 	dsi->lanes = 4;
+ 	dsi->format = MIPI_DSI_FMT_RGB888;
++	/*
++	 * The panel's own DSC receiver is configured for one packet per line
++	 * carrying both slices (the vendor node sets
++	 * qcom,mdss-dsc-slice-per-pkt = 2). msm only packetises that way when
++	 * this flag is set: without it dsc_slice_per_pkt stays 1, so each line
++	 * is sent as two 558-byte packets and PKT_PER_LINE is programmed for 2,
++	 * which the panel decodes into the wrong slice offsets.
++	 */
+ 	dsi->mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET |
+-			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
++			  MIPI_DSI_CLOCK_NON_CONTINUOUS |
++			  MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+ 
+ 	ctx->panel.prepare_prev_first = true;
+ 

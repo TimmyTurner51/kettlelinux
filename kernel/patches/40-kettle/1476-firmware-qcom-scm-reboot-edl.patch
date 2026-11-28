@@ -1,0 +1,80 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] firmware: qcom: scm: enter EDL on "reboot edl"
+
+Downstream kernels put Qualcomm devices into emergency download (EDL) on
+"reboot edl": the NX729J's stock qcom-dload-mode.ko passes mode 1 to
+qcom_scm_set_download_mode(), which writes it to TCSR_BOOT_MISC_DETECT
+(the qcom,dload-mode register), and sets reboot_mode to REBOOT_WARM.
+Upstream only drives the dump bits of that register (QCOM_DLOAD_MASK), so
+the only way into EDL is the device's key combination: a device can be
+reflashed remotely only while someone holds its buttons.
+
+Register a restart handler, ahead of PSCI's, that does the same for the
+"edl" command: clear the dump bits, set bit 0, and ask for a warm reset.
+Other restarts are untouched.
+
+--- a/drivers/firmware/qcom/qcom_scm.c	2026-11-22 21:01:28.779541704 -0600
++++ b/drivers/firmware/qcom/qcom_scm.c	2026-11-22 21:01:28.791541700 -0600
+@@ -27,6 +27,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/reset-controller.h>
+ #include <linux/remoteproc.h>
+ #include <linux/sizes.h>
+@@ -143,6 +144,8 @@
+ #define QCOM_DLOAD_FULLDUMP	1
+ #define QCOM_DLOAD_MINIDUMP	2
+ #define QCOM_DLOAD_BOTHDUMP	3
++/* outside QCOM_DLOAD_MASK: the boot stages stop in emergency download (EDL) */
++#define QCOM_DLOAD_EDL		BIT(0)
+ 
+ /* Minidump destination values written to always-on SRAM for boot firmware */
+ #define QCOM_MINIDUMP_DEST_USB		0x0
+@@ -576,6 +579,30 @@
+ 		writel_relaxed(minidump_dest, scm->minidump_sram);
+ }
+ 
++/*
++ * "reboot edl", as downstream's qcom-dload-mode handles it: puts the device in
++ * emergency download without its key combination. The boot stages only keep the
++ * bit across a warm reset. Restart handlers run after qcom_scm_shutdown(), so its
++ * NODUMP write cannot clear the bit again.
++ */
++static int qcom_scm_restart_edl(struct sys_off_data *data)
++{
++	struct qcom_scm *scm = data->cb_data;
++
++	if (!data->cmd || strcmp(data->cmd, "edl"))
++		return NOTIFY_DONE;
++
++	if (qcom_scm_io_rmw(scm->dload_mode_addr, QCOM_DLOAD_MASK | QCOM_DLOAD_EDL,
++			    QCOM_DLOAD_EDL)) {
++		dev_err(scm->dev, "failed to set EDL download mode\n");
++		return NOTIFY_DONE;
++	}
++
++	reboot_mode = REBOOT_WARM;
++
++	return NOTIFY_DONE;
++}
++
+ struct qcom_scm_pas_context *devm_qcom_scm_pas_context_alloc(struct device *dev,
+ 							     u32 pas_id,
+ 							     phys_addr_t mem_phys,
+@@ -2916,6 +2943,14 @@
+ 	 */
+ 	qcom_scm_set_download_mode(scm, download_mode);
+ 
++	if (scm->dload_mode_addr) {
++		ret = devm_register_sys_off_handler(scm->dev, SYS_OFF_MODE_RESTART,
++						    SYS_OFF_PRIO_HIGH,
++						    qcom_scm_restart_edl, scm);
++		if (ret)
++			dev_warn(scm->dev, "reboot edl unavailable: %d\n", ret);
++	}
++
+ 	/*
+ 	 * Disable SDI if indicated by DT that it is enabled by default.
+ 	 */

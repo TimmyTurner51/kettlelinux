@@ -1,0 +1,1594 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Nubia RedMagic 8S Pro (NX729J), Qualcomm SM8550 "kalama".
+ *
+ * Derived from sm8550-mtp.dts for the SoC plumbing (UFS, USB, PMIC), with this
+ * board's own values taken from the vendor dtbo.img (entry14, Kalama MTP):
+ *   - rail voltages and the panel supply set (dsi_panel_pwr_supply_z50u)
+ *   - panel: BF068 / Raydium RM692H0, 1116x2480, reset on TLMM 133 (active-high),
+ *     TE on TLMM 86 (mdp_vsync), display_panel_vddio on TLMM 89, AVDD on PM8550 GPIO 11
+ *   - volume up on PM8550 GPIO 6 (active-low), volume down on PMK8550 PON RESIN
+ *     (PM8550 GPIO 9 is the cooling fan PWM, so Nubia disabled key_vol_down on it)
+ *   - physical red Game-Mode slider switch on TLMM 17 (active-low Hall sensor)
+ *   - WCN7850 Wi-Fi (PCIe0) & Bluetooth (UART14)
+ *   - WCD9385 audio codec (SoundWire swr1/swr2, reset on TLMM 108) for the 3.5 mm jack
+ *     and analog mics; the built-in stereo speakers are dual NXP TFA9873+ I2C SmartPAs
+ *     on qupv3_hub_i2c4 (0x34/0x35, reset TLMM 121/123) fed by PRIMARY_MI2S_RX
+ *     (LPASS LPI i2s3 pins) through the plain-I2S tfa987x driver.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include "sm8550.dtsi"
+#include "pm8010.dtsi"
+#include "pm8550.dtsi"
+#include "pm8550b.dtsi"
+#define PMK8550VE_SID 5
+#include "pm8550ve.dtsi"
+#include "pm8550vs.dtsi"
+#include "pmk8550.dtsi"
+
+/ {
+	model = "Nubia RedMagic 8S Pro (NX729J)";
+	compatible = "nubia,nx729j", "qcom,sm8550";
+	chassis-type = "handset";
+
+	aliases {
+		serial0 = &uart7;
+		serial1 = &uart14;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&vol_up_n>;
+
+		key-volume-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	/*
+	 * Physical red Game-Mode slider switch on the right rail. Vendor entry14.dtb
+	 * pairs two Hall sensors (TLMM 17 South, TLMM 85 North) in gpio_keys_nubia;
+	 * TLMM 17 alone cleanly tracks the latched switch state (active-low).
+	 */
+	gpio-keys-gameswitch {
+		compatible = "gpio-keys";
+		label = "gpio-keys-gameswitch";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&game_sw_default>;
+
+		switch-game-mode {
+			label = "Game Mode Switch";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_KEYPAD_SLIDE>;
+			gpios = <&tlmm 17 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+			wakeup-source;
+		};
+	};
+
+	sound {
+		compatible = "qcom,sm8550-sndcard", "qcom,sm8450-sndcard";
+		model = "Nubia-NX729J";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2s0_default>;
+
+		/* The DSP graph does not own the PRIMARY MI2S bit clock: without
+		 * this the BE streams but no BCLK leaves TLMM gpio126-129 and the
+		 * BCLK-slaved TFA9874 amps report NOCLK=1 and stay silent.
+		 */
+		clocks = <&q6prmcc LPASS_CLK_ID_PRI_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "i2s_clk";
+
+		assigned-clocks = <&q6prmcc LPASS_CLK_ID_PRI_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		assigned-clock-rates = <1536000>;
+		audio-routing = "IN1_HPHL", "HPHL_OUT",
+				"IN2_HPHR", "HPHR_OUT",
+				"AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
+				"AMIC3", "MIC BIAS3",
+				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS4",
+				"TX SWR_INPUT0", "ADC1_OUTPUT",
+				"TX SWR_INPUT1", "ADC2_OUTPUT",
+				"TX SWR_INPUT0", "ADC3_OUTPUT",
+				"TX SWR_INPUT1", "ADC4_OUTPUT";
+
+		speaker-dai-link {
+			link-name = "Primary MI2S Playback";
+
+			cpu {
+				sound-dai = <&q6apmbedai PRIMARY_MI2S_RX>;
+			};
+
+			codec {
+				sound-dai = <&spk_amp_left>, <&spk_amp_right>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		wcd-playback-dai-link {
+			link-name = "WCD Playback";
+
+			cpu {
+				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+			};
+
+			codec {
+				sound-dai = <&wcd938x 0>, <&swr1 0>, <&lpass_rxmacro 0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+
+			cpu {
+				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+
+			codec {
+				sound-dai = <&wcd938x 1>, <&swr2 0>, <&lpass_txmacro 0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		dp0-dai-link {
+			link-name = "DP0 Playback";
+
+			cpu {
+				sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
+			};
+
+			codec {
+				sound-dai = <&mdss_dp0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9385-codec";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&wcd_default>;
+
+		qcom,micbias1-microvolt = <1800000>;
+		qcom,micbias2-microvolt = <1800000>;
+		qcom,micbias3-microvolt = <1800000>;
+		qcom,micbias4-microvolt = <1800000>;
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_l15b_1p8>;
+		vdd-rxtx-supply = <&vreg_l15b_1p8>;
+		vdd-io-supply = <&vreg_l15b_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob1>;
+
+		#sound-dai-cells = <1>;
+	};
+
+	pmic-glink {
+		compatible = "qcom,sm8550-pmic-glink", "qcom,pmic-glink";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		connector@0 {
+			compatible = "usb-c-connector";
+			reg = <0>;
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in: endpoint {
+						remote-endpoint = <&usb_1_dwc3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					pmic_glink_ss_in: endpoint {
+						remote-endpoint = <&usb_dp_qmpphy_out>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+
+					pmic_glink_sbu: endpoint {
+						remote-endpoint = <&usb0_sbu_mux>;
+					};
+				};
+
+			};
+		};
+	};
+
+	/* Nubia vendor DT (nubia_usb_switch_dp_gpio_ctrl): TLMM 90 = switch-en (flag 1), TLMM 91 = switch-mode (flag 0) */
+	usb0-sbu-mux {
+		compatible = "gpio-sbu-mux";
+
+		enable-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
+		select-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			usb0_sbu_mux: endpoint {
+				remote-endpoint = <&pmic_glink_sbu>;
+			};
+		};
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/*
+	 * Panel VDDD (1.8 V) is switched, and not by an LDO: the vendor's
+	 * dsi-display node takes vddd-supply from `display_vddio`, a fixed
+	 * regulator whose enable is TLMM GPIO 89.
+	 */
+	display_vddio: regulator-display-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "display_vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+
+		gpio = <&tlmm 89 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/*
+	 * The vendor's `trega` rail (dsi_panel_pwr_supply_trega), on TLMM 87,
+	 * active-high and boot-on. This panel uses the z50u supply set, which has
+	 * no trega entry, so nothing consumes this rail; it is kept on because the
+	 * vendor keeps it on at boot and switching it off is the riskier change.
+	 */
+	display_panel_vddio: regulator-display-vddio {
+		compatible = "regulator-fixed";
+		regulator-name = "display_panel_vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+
+		gpio = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/*
+	 * Touch I/O rail. The vendor tree drives it from iovdd-enable-gpio
+	 * TLMM GPIO 59 (active-high) rather than from a PMIC rail.
+	 */
+	touch_vddio: regulator-touch-vddio {
+		compatible = "regulator-fixed";
+		regulator-name = "touch_vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+
+		gpio = <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/*
+	 * Panel AVDD (ELVDD). The vendor tree has display_panel_avdd as a fixed
+	 * regulator enabled by PM8550 (SPMI SID 1) GPIO 11: gpio = <0x2b 11 0>,
+	 * where phandle 0x2b is qcom,pm8550@1/pinctrl@8800, and its
+	 * display_panel_avdd_default state names "gpio11" on that same controller.
+	 * PM8550B (SID 7) is not it: Linux has no write access to that GPIO block,
+	 * so the pin setup failed with -EPERM, the regulator never probed, the
+	 * panel deferred forever, and msm (and with it the GPU) never bound.
+	 * The rail is 5.5 V and already on from the bootloader's splash.
+	 */
+	display_panel_avdd: regulator-display-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "display_panel_avdd";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+
+		gpio = <&pm8550_gpios 11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-enable-ramp-delay = <233>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&panel_avdd_en>;
+	};
+
+	/*
+	 * WCN7850 ("kiwi"): Wi-Fi on PCIe0, Bluetooth on UART14. The vendor tree uses the same
+	 * enable pins (TLMM 80/81, sw-ctrl 82) and the same PMIC rails as the QRD:
+	 * rfa1p2 S4G, rfa1p8 S6G, io L15B, dig S4E, aon S2G, wlan S5G.
+	 */
+	wcn7850-pmu {
+		compatible = "qcom,wcn7850-pmu";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en>, <&bt_default>, <&pmk8550_sleep_clk>;
+
+		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
+		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
+
+		vdd-supply = <&vreg_s5g_0p8>;
+		vddio-supply = <&vreg_l15b_1p8>;
+		vddaon-supply = <&vreg_s2g_0p8>;
+		vdddig-supply = <&vreg_s4e_0p9>;
+		vddrfa1p2-supply = <&vreg_s4g_1p3>;
+		vddrfa1p8-supply = <&vreg_s6g_1p8>;
+
+		regulators {
+			vreg_pmu_rfa_cmn: ldo0 {
+				regulator-name = "vreg_pmu_rfa_cmn";
+			};
+
+			vreg_pmu_aon_0p59: ldo1 {
+				regulator-name = "vreg_pmu_aon_0p59";
+			};
+
+			vreg_pmu_wlcx_0p8: ldo2 {
+				regulator-name = "vreg_pmu_wlcx_0p8";
+			};
+
+			vreg_pmu_wlmx_0p85: ldo3 {
+				regulator-name = "vreg_pmu_wlmx_0p85";
+			};
+
+			vreg_pmu_btcmx_0p85: ldo4 {
+				regulator-name = "vreg_pmu_btcmx_0p85";
+			};
+
+			vreg_pmu_rfa_0p8: ldo5 {
+				regulator-name = "vreg_pmu_rfa_0p8";
+			};
+
+			vreg_pmu_rfa_1p2: ldo6 {
+				regulator-name = "vreg_pmu_rfa_1p2";
+			};
+
+			vreg_pmu_rfa_1p8: ldo7 {
+				regulator-name = "vreg_pmu_rfa_1p8";
+			};
+
+			vreg_pmu_pcie_0p9: ldo8 {
+				regulator-name = "vreg_pmu_pcie_0p9";
+			};
+
+			vreg_pmu_pcie_1p8: ldo9 {
+				regulator-name = "vreg_pmu_pcie_1p8";
+			};
+		};
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8550-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		vdd-bob1-supply = <&vph_pwr>;
+		vdd-bob2-supply = <&vph_pwr>;
+		vdd-l1-l4-l10-supply = <&vreg_s6g_1p8>;
+		vdd-l2-l13-l14-supply = <&vreg_bob1>;
+		vdd-l3-supply = <&vreg_s4g_1p3>;
+		vdd-l5-l16-supply = <&vreg_bob1>;
+		vdd-l6-l7-supply = <&vreg_bob1>;
+		vdd-l8-l9-supply = <&vreg_bob1>;
+		vdd-l11-supply = <&vreg_s4g_1p3>;
+		vdd-l12-supply = <&vreg_s6g_1p8>;
+		vdd-l15-supply = <&vreg_s6g_1p8>;
+		vdd-l17-supply = <&vreg_bob2>;
+
+		vreg_bob1: bob1 {
+			regulator-name = "vreg_bob1";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_bob2: bob2 {
+			regulator-name = "vreg_bob2";
+			regulator-min-microvolt = <2704000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1b_1p8: ldo1 {
+			regulator-name = "vreg_l1b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2b_3p0: ldo2 {
+			regulator-name = "vreg_l2b_3p0";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* not configured by the vendor tree (no voltage set); kept for the USB repeater */
+		vreg_l5b_3p1: ldo5 {
+			regulator-name = "vreg_l5b_3p1";
+			regulator-min-microvolt = <3104000>;
+			regulator-max-microvolt = <3104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6b_1p8: ldo6 {
+			regulator-name = "vreg_l6b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7b_1p8: ldo7 {
+			regulator-name = "vreg_l7b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l8b_1p8: ldo8 {
+			regulator-name = "vreg_l8b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9b_2p9: ldo9 {
+			regulator-name = "vreg_l9b_2p9";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l10b_1p8: ldo10 {
+			regulator-name = "vreg_l10b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l11b_1p2: ldo11 {
+			regulator-name = "vreg_l11b_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1504000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l12b_1p8: ldo12 {
+			regulator-name = "vreg_l12b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l13b_3p0: ldo13 {
+			regulator-name = "vreg_l13b_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l14b_3p2: ldo14 {
+			regulator-name = "vreg_l14b_3p2";
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l15b_1p8: ldo15 {
+			regulator-name = "vreg_l15b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * PM8550 L16 is the fan rail (vendor "pm_humu_l16"). The vendor's
+		 * soc_fan.c sets it to exactly 3.312 V before enabling it, so pin
+		 * the setpoint here instead: pwm-fan only enables its fan-supply
+		 * and never programs a voltage. Nothing else on this board takes
+		 * this rail.
+		 */
+		vreg_l16b_2p8: ldo16 {
+			regulator-name = "vreg_l16b_2p8";
+			regulator-min-microvolt = <3312000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l17b_2p5: ldo17 {
+			regulator-name = "vreg_l17b_2p5";
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <2504000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8550vs-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-l3-supply = <&vreg_s4e_0p9>;
+
+		vreg_l1c_1p2: ldo1 {
+			regulator-name = "vreg_l1c_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3c_0p91: ldo3 {
+			regulator-name = "vreg_l3c_0p9";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-2 {
+		compatible = "qcom,pm8550vs-rpmh-regulators";
+		qcom,pmic-id = "d";
+
+		vdd-l1-supply = <&vreg_s4e_0p9>;
+
+		vreg_l1d_0p88: ldo1 {
+			regulator-name = "vreg_l1d_0p88";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-3 {
+		compatible = "qcom,pm8550vs-rpmh-regulators";
+		qcom,pmic-id = "e";
+
+		vdd-l1-supply = <&vreg_s4e_0p9>;
+		vdd-l2-supply = <&vreg_s4e_0p9>;
+		vdd-l3-supply = <&vreg_s4g_1p3>;
+		vdd-s4-supply = <&vph_pwr>;
+		vdd-s5-supply = <&vph_pwr>;
+
+		vreg_s4e_0p9: smps4 {
+			regulator-name = "vreg_s4e_0p9";
+			regulator-min-microvolt = <904000>;
+			regulator-max-microvolt = <984000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s5e_1p1: smps5 {
+			regulator-name = "vreg_s5e_1p1";
+			regulator-min-microvolt = <1010000>;
+			regulator-max-microvolt = <1120000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1e_0p88: ldo1 {
+			regulator-name = "vreg_l1e_0p88";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2e_0p9: ldo2 {
+			regulator-name = "vreg_l2e_0p9";
+			regulator-min-microvolt = <870000>;
+			regulator-max-microvolt = <970000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3e_1p2: ldo3 {
+			regulator-name = "vreg_l3e_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-4 {
+		compatible = "qcom,pm8550ve-rpmh-regulators";
+		qcom,pmic-id = "f";
+
+		vdd-l1-supply = <&vreg_s4e_0p9>;
+		vdd-l2-supply = <&vreg_s4e_0p9>;
+		vdd-l3-supply = <&vreg_s4e_0p9>;
+		vdd-s4-supply = <&vph_pwr>;
+
+		vreg_s4f_0p5: smps4 {
+			regulator-name = "vreg_s4f_0p5";
+			regulator-min-microvolt = <300000>;
+			regulator-max-microvolt = <700000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1f_0p9: ldo1 {
+			regulator-name = "vreg_l1f_0p9";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2f_0p88: ldo2 {
+			regulator-name = "vreg_l2f_0p88";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3f_0p91: ldo3 {
+			regulator-name = "vreg_l3f_0p91";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-5 {
+		compatible = "qcom,pm8550vs-rpmh-regulators";
+		qcom,pmic-id = "g";
+
+		vdd-l1-supply = <&vreg_s4g_1p3>;
+		vdd-l2-supply = <&vreg_s4g_1p3>;
+		vdd-l3-supply = <&vreg_s4g_1p3>;
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-s3-supply = <&vph_pwr>;
+		vdd-s4-supply = <&vph_pwr>;
+		vdd-s5-supply = <&vph_pwr>;
+		vdd-s6-supply = <&vph_pwr>;
+
+		vreg_s1g_1p2: smps1 {
+			regulator-name = "vreg_s1g_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1300000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s2g_0p8: smps2 {
+			regulator-name = "vreg_s2g_0p8";
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1036000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s3g_0p7: smps3 {
+			regulator-name = "vreg_s3g_0p7";
+			regulator-min-microvolt = <300000>;
+			regulator-max-microvolt = <1004000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s4g_1p3: smps4 {
+			regulator-name = "vreg_s4g_1p3";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1352000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s5g_0p8: smps5 {
+			regulator-name = "vreg_s5g_0p8";
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1004000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s6g_1p8: smps6 {
+			regulator-name = "vreg_s6g_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1g_1p2: ldo1 {
+			regulator-name = "vreg_l1g_1p2";
+			regulator-min-microvolt = <1144000>;
+			regulator-max-microvolt = <1256000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2g_1p2: ldo2 {
+			regulator-name = "vreg_l2g_1p2";
+			regulator-min-microvolt = <1100000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3g_1p2: ldo3 {
+			regulator-name = "vreg_l3g_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-6 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "m";
+
+		vdd-l1-l2-supply = <&vreg_s4g_1p3>;
+		vdd-l3-l4-supply = <&vreg_bob2>;
+		vdd-l5-supply = <&vreg_s6g_1p8>;
+		vdd-l6-supply = <&vreg_s6g_1p8>;
+		vdd-l7-supply = <&vreg_bob1>;
+
+		vreg_l1m_1p0: ldo1 {
+			regulator-name = "vreg_l1m_1p0";
+			regulator-min-microvolt = <920000>;
+			regulator-max-microvolt = <1056000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2m_1p1: ldo2 {
+			regulator-name = "vreg_l2m_1p1";
+			regulator-min-microvolt = <1056000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3m_2p8: ldo3 {
+			regulator-name = "vreg_l3m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4m_2p8: ldo4 {
+			regulator-name = "vreg_l4m_2p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5m_1p8: ldo5 {
+			regulator-name = "vreg_l5m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6m_2p8: ldo6 {
+			regulator-name = "vreg_l6m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7m_2p9: ldo7 {
+			regulator-name = "vreg_l7m_2p9";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2904000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-7 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "n";
+
+		vdd-l1-l2-supply = <&vreg_s4g_1p3>;
+		vdd-l3-l4-supply = <&vreg_bob2>;
+		vdd-l5-supply = <&vreg_s6g_1p8>;
+		vdd-l6-supply = <&vreg_bob1>;
+		vdd-l7-supply = <&vreg_bob1>;
+
+		vreg_l1n_1p1: ldo1 {
+			regulator-name = "vreg_l1n_1p1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2n_1p1: ldo2 {
+			regulator-name = "vreg_l2n_1p1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3n_2p8: ldo3 {
+			regulator-name = "vreg_l3n_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4n_2p8: ldo4 {
+			regulator-name = "vreg_l4n_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5n_1p8: ldo5 {
+			regulator-name = "vreg_l5n_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6n_3p3: ldo6 {
+			regulator-name = "vreg_l6n_3p3";
+			regulator-min-microvolt = <3304000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7n_2p96: ldo7 {
+			regulator-name = "vreg_l7n_2p96";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/* GPI DMA for QUP1 (geniqup@ac0000): spi4 (touch) requests its tx/rx channels here and
+ * defers forever ("Failed to get tx DMA ch") while this controller is disabled. */
+&gpi_dma1 {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8550/a740_zap.mbn";
+};
+
+&i2c_master_hub_0 {
+	status = "okay";
+};
+
+&i2c0 {
+	/* qupv3_se0_i2c: carries Nubia's aw22xxx_led@6a RGB controller (reset TLMM 14, irq TLMM 15) */
+	status = "okay";
+};
+
+
+&iris {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dp0 {
+	sound-name-prefix = "Display Port0";
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l3e_1p2>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "raydium,rm692h0";
+		reg = <0>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&panel_reset_active>, <&sde_te>;
+		pinctrl-1 = <&panel_reset_suspend>, <&sde_te>;
+
+		/* dsi_panel_pwr_supply_z50u: vddd 1.8 V, vdd 1.2 V, vci 3.0 V.
+		 * VDDD is the gpio-89 switched rail, not LDO12B; LDO12B is the
+		 * display node's vddio (see the vendor dsi-display supplies).
+		 */
+		vddd-supply = <&display_vddio>;
+		vdd-supply = <&vreg_l11b_1p2>;
+		vci-supply = <&vreg_l13b_3p0>;
+		avdd-supply = <&display_panel_avdd>;
+
+		/* qcom,platform-reset-gpio = <&tlmm 133 0>, i.e. active-high */
+		reset-gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel0_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l1e_0p88>;
+	status = "okay";
+};
+
+&pm8550b_eusb2_repeater {
+	vdd18-supply = <&vreg_l15b_1p8>;
+	vdd3-supply = <&vreg_l5b_3p1>;
+};
+
+/*
+ * Touch: Goodix GT9916R ("Berlin D") on QUP SE4 running as SPI. From the vendor
+ * tree: SPI CS0, IRQ on TLMM 25 (falling edge), reset on TLMM 24 (driven low to reset),
+ * avdd from pm_humu_l14 (3.2 V), iovdd from TLMM 59. The coordinate maxima are
+ * the vendor's panel-max values, which are the IC's own 16x raw scale.
+ *
+ * The in-tree driver does not parse goodix,firmware-name / config-name: mainline
+ * support deliberately leaves firmware and config flashing out (see
+ * drivers/input/touchscreen/goodix_berlin_core.c), using whatever is programmed
+ * into the part.
+ */
+&spi4 {
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "goodix,gt9916";
+		reg = <0>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <25 IRQ_TYPE_EDGE_FALLING>;
+
+		/* The vendor's raw flag 0 means the line is driven low to reset. goodix-berlin
+		 * asserts and then deasserts reset logically, so the line must be active-low or
+		 * the chip is left held in reset. */
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+
+		avdd-supply = <&vreg_l14b_3p2>;
+		vddio-supply = <&touch_vddio>;
+
+		touchscreen-size-x = <17856>;
+		touchscreen-size-y = <39680>;
+
+		spi-max-frequency = <10000000>;
+	};
+};
+
+&pm8550vs_c {
+	status = "okay";
+};
+
+&pm8550vs_d {
+	status = "okay";
+};
+
+&pm8550vs_e {
+	status = "okay";
+};
+
+&pm8550vs_g {
+	status = "okay";
+};
+
+&pcie0 {
+	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
+
+	pinctrl-0 = <&pcie0_default_state>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l1e_0p88>;
+	vdda-pll-supply = <&vreg_l3e_1p2>;
+
+	status = "okay";
+};
+
+&pcie0_port0 {
+	wifi@0 {
+		compatible = "pci17cb,1107";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+	};
+};
+
+&pmk8550_gpios {
+	pmk8550_sleep_clk: sleep-clk-state {
+		pins = "gpio3";
+		function = "func1";
+		input-disable;
+		output-enable;
+		bias-disable;
+		power-source = <0>;
+	};
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/*
+ * Vendor ABL maps SDAM reboot_reason = 5 to SetVerityMode(1) in RPMB, which
+ * permanently clears the red AVB "Your device is corrupt" (EIO) screen.
+ */
+&{/reboot-mode} {
+	mode-dm-verity-enforcing = <0x05>;
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+/*
+ * The ADSP runs the charger firmware behind pmic-glink: without it qcom_battmgr answers every
+ * battery property with -EAGAIN and USB-C roles fall back to device mode (see &usb_1).
+ * Secure boot only accepts Nubia's signed images (the stock modem partition's image/adsp*),
+ * so they get a device path rather than linux-firmware's qcom/sm8550/adsp.mbn. Split .mdt
+ * images load as is: the mdt loader fetches each segment from its .bNN file.
+ */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8550/nubia/nx729j/adsp.mdt",
+			"qcom/sm8550/nubia/nx729j/adsp_dtb.mdt";
+	status = "okay";
+};
+
+&tlmm {
+	gpio-reserved-ranges = <32 8>;
+
+	bt_default: bt-default-state {
+		bt-en-pins {
+			pins = "gpio81";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+		};
+
+		sw-ctrl-pins {
+			pins = "gpio82";
+			function = "gpio";
+			bias-pull-down;
+		};
+	};
+
+	wlan_en: wlan-en-state {
+		pins = "gpio80";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-down;
+	};
+
+	panel_reset_active: panel-reset-active-state {
+		pins = "gpio133";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	panel_reset_suspend: panel-reset-suspend-state {
+		pins = "gpio133";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	game_sw_default: game-sw-default-state {
+		pins = "gpio17";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	sde_te: sde-te-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	wcd_default: wcd-reset-n-active-state {
+		pins = "gpio108";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-low;
+	};
+};
+
+&lpass_vamacro {
+	qcom,dmic-sample-rate = <4800000>;
+};
+
+&lpass_wsamacro {
+	status = "disabled";
+};
+
+&swr1 {
+	status = "okay";
+
+	wcd_rx: codec@0,4 {
+		compatible = "sdw20217010d00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	wcd_tx: codec@0,3 {
+		compatible = "sdw20217010d00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <2 2 3 4>;
+	};
+};
+
+&uart7 {
+	status = "okay";
+};
+
+&uart14 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7850-bt";
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+
+		max-speed = <3200000>;
+	};
+};
+
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
+	/*
+	 * vcc from BOB1, not the MTP's L17B/2.5 V. The vendor tree powers UFS VCC
+	 * from pm_humu_bob1 (~3.0 V), so this part is 3.3 V-class; feeding it the
+	 * reference design's 2.5 V rail would undervolt it and the link would fail
+	 * to initialise. vccq and vddp-ref-clk do match the reference (pm_v6g_l1
+	 * and pm_v6g_l3, both 1.2 V).
+	 */
+	vcc-supply = <&vreg_bob1>;
+	vcc-max-microamp = <1300000>;
+	vccq-supply = <&vreg_l1g_1p2>;
+	vccq-max-microamp = <1200000>;
+	vdd-hba-supply = <&vreg_l3g_1p2>;
+
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	/* vendor: pm_v6e_s4 (0.904 V), pm_v6e_l3_ao (1.2 V), pm_v6e_l1_ao (0.88 V) */
+	vdda-phy-supply = <&vreg_s4e_0p9>;
+	vdda-pll-supply = <&vreg_l3e_1p2>;
+	vdda-qref-supply = <&vreg_l1e_0p88>;
+
+	status = "okay";
+};
+
+/*
+ * USB. `usb_1` carries usb-role-switch, and the dwc3 core falls back to
+ * DWC3_GCTL_PRTCAP_DEVICE when the role switch reports nothing (drivers/usb/dwc3/
+ * drd.c: dwc3_setup_role_switch()), while the qcom glue enables the VBus override
+ * for peripheral mode (dwc3-qcom.c). That matters here: role switching normally
+ * comes from TCPM over pmic-glink, which needs the ADSP (&remoteproc_adsp) running:
+ * until it is (no firmware, qcom_q6v5_pas not loaded), a port with no fallback would
+ * never enumerate and the agent control channel would have no transport. Leaving dr_mode at its
+ * OTG default therefore yields a device-mode port when TCPM is absent and a real
+ * role switch when it is not.
+ */
+&usb_1 {
+	status = "okay";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
+};
+
+&usb_1_hsphy {
+	vdd-supply = <&vreg_l1e_0p88>;
+	vdda12-supply = <&vreg_l3e_1p2>;
+
+	phys = <&pm8550b_eusb2_repeater>;
+
+	status = "okay";
+};
+
+&usb_dp_qmpphy {
+	vdda-phy-supply = <&vreg_l3f_0p91>;
+	vdda-pll-supply = <&vreg_l3e_1p2>;
+
+	status = "okay";
+};
+
+&usb_dp_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&xo_board {
+	clock-frequency = <76800000>;
+};
+
+/*
+ * Firmware carveouts.
+ *
+ * Mu publishes one /memory span from the UEFI memory map, which tells Linux the whole
+ * span is usable RAM. That is only safe if every region the firmware keeps for itself is
+ * reserved here. Most of these were previously added to the embedded FdtBlob by
+ * decompiling and re-compiling it (see work/add-carveout-reservations.py,
+ * work/add-dbi-reservation.sh); they are declared here instead so the device tree is the
+ * single source of truth and a rebuild cannot silently drop one.
+ *
+ * Over-reserving costs usable RAM; under-reserving lets the kernel scribble over
+ * firmware-owned memory -- most visibly the splash, which is being scanned out.
+ *
+ * 0x81200000  RSRV0, between hyp-tags and the XBL log
+ * 0x86E00000  ramoops (also the pstore console)
+ * 0x87000000  the firmware DEBUG ring
+ * 0x9B09C000  gap between gpu-micro-code and spss
+ * 0xA2A80000  display demura
+ * 0xA6100000  DBI dump window
+ * 0xA7000000  the firmware volume Mu itself runs from
+ * 0xB8000000  splash / display reserved (the framebuffer Mu draws the boot UI on)
+ * 0xE66B9000  tail of hw-fence shmem
+ */
+&reserved_memory {
+	/*
+	 * ramoops: reservation only -- the backend is created from the kernel command line.
+	 *
+	 * This node deliberately has NO compatible, so of_platform_default_populate does not
+	 * create a device for it. Instead the kernel is started with
+	 *
+	 *     ramoops.mem_address=0x86e00000 ramoops.mem_size=0x200000 \
+	 *     ramoops.record_size=0x10000 ramoops.console_size=0x1f0000
+	 *
+	 * which makes ramoops_register_dummy() create the backend at postcore_initcall. That
+	 * matters because pstore's console uses CON_PRINTBUFFER and dumps the entire printk ring
+	 * the moment it registers: registering at postcore captures the whole boot, including
+	 * everything printed before it. Registering from the device tree instead happens at
+	 * arch_initcall_sync, after qcom,cmd-db / qcom,smem / qcom,rmtfs-mem have probed -- and
+	 * any one of those blocking would leave no log at all.
+	 *
+	 * record_size must be non-zero on purpose. ramoops_probe() rejects a second backend with
+	 * "already initialized" only when max_dump_cnt is set, and ramoops_init_przs() leaves that
+	 * at 0 when the dump area is zero-sized. A console-only layout therefore leaves the guard
+	 * inert, and a second ramoops backend (for instance an older firmware whose DTB still has
+	 * compatible = "ramoops") would re-initialise and wipe the console record. A 64 KiB record
+	 * area sets max_dump_cnt = 1 and arms the guard.
+	 *
+	 * Leaving the compatible here would also create a second ramoops device later, which
+	 * would re-initialise the same persistent_ram area and wipe the captured log.
+	 */
+	ramoops_region: ramoops@86e00000 {
+		reg = <0 0x86e00000 0 0x200000>;
+		no-map;
+	};
+
+	splash_region: splash-region@b8000000 {
+		reg = <0 0xb8000000 0 0x2b00000>;
+		no-map;
+	};
+
+	rsrv0_region: rsrv0-region@81200000 {
+		reg = <0 0x81200000 0 0x800000>;
+		no-map;
+	};
+
+	debug_ring_region: debug-ring-region@87000000 {
+		reg = <0 0x87000000 0 0x100000>;
+		no-map;
+	};
+
+	spss_guard_region: spss-guard-region@9b09c000 {
+		reg = <0 0x9b09c000 0 0x64000>;
+		no-map;
+	};
+
+	demura_region: demura-region@a2a80000 {
+		reg = <0 0xa2a80000 0 0x2b00000>;
+		no-map;
+	};
+
+	dbi_dump_region: dbi-dump-region@a6100000 {
+		reg = <0 0xa6100000 0 0xf00000>;
+		no-map;
+	};
+
+	uefi_fv_region: uefi-fv-region@a7000000 {
+		reg = <0 0xa7000000 0 0x1000000>;
+		no-map;
+	};
+
+	hwfence_tail: hwfence-tail@e66b9000 {
+		reg = <0 0xe66b9000 0 0x64000>;
+		no-map;
+	};
+
+	chipinfo_mem: chipinfo-region@81cf4000 {
+		reg = <0 0x81cf4000 0 0x1000>;
+		no-map;
+	};
+
+	oem_vm_gap_region: oem-vm-gap-region@f8200000 {
+		reg = <0 0xf8200000 0 0x200000>;
+		no-map;
+	};
+
+	llcc_lpi_mem: llcc_lpi_region@ff800000 {
+		reg = <0 0xff800000 0 0x600000>;
+		no-map;
+	};
+};
+
+/*
+ * Fan: Nubia's "soc,fan" hardware, driven from mainline instead of their vendor driver.
+ *
+ * The vendor's soc_fan.c targets 5.15 and does not port here, but nothing in it is
+ * needed to just make the fan spin: the variable is PWM duty, and the tacho was only
+ * used for closed-loop correction. The pieces already exist in this tree:
+ *
+ *   control  PM8550 LPG channel 3. The vendor declares it as a private node at SPMI
+ *            0xeb00; in mainline it is the last channel of pm8350c_pwm_data, whose
+ *            bases run 0xe800..0xeb00. Several SM8550 handhelds in this tree drive a
+ *            fan from <&pm8550_pwm 3> the same way.
+ *   pin      PM8550 GPIO 9, alternate function 1 (the LPG output), 1.8 V, push-pull.
+ *   power    PM8550 L16 at 3.312 V ("pm_humu_l16" in the vendor tree).
+ *   tacho    TLMM GPIO 174, pulled up. Configured but unused: pwm-fan is open-loop.
+ *
+ * The vendor drove six discrete levels and its duty maths cannot be copied literally
+ * (8000 ns of a 1 ms period is a 0.8 % step, which no blower starts on), so this uses
+ * the curve the other SM8550 boards here use: a percentage ramp from 45 C upward,
+ * evaluated by step_wise.
+ */
+&pm8550_gpios {
+	vol_up_n: vol-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	/* Vendor display_panel_avdd_default, verbatim. */
+	panel_avdd_en: panel-avdd-en-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <1>;
+		qcom,drive-strength = <3>;
+		bias-disable;
+		output-enable;
+		input-disable;
+	};
+
+	/* Vendor fan_pwm sets output-high, which sets PMIC_GPIO_LV_MV_OUTPUT_INVERT
+	 * in PM8550 DIG_OUT_SOURCE_CTL so pwm1=0 is off and pwm1=255 is full speed.
+	 */
+	fan_pwm_default: fan-pwm-default-state {
+		pins = "gpio9";
+		function = "func1";
+		output-high;
+		output-enable;
+		input-disable;
+		bias-disable;
+		power-source = <0>;		/* 1.8 V */
+		qcom,drive-strength = <3>;	/* PMIC_GPIO_STRENGTH_LOW */
+	};
+};
+
+&pm8550_pwm {
+	status = "okay";
+};
+
+&tlmm {
+	fan_tach_default: fan-tach-default-state {
+		pins = "gpio174";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+/ {
+	fan: pwm-fan {
+		compatible = "pwm-fan";
+
+		pwm-names = "fan";
+		pwms = <&pm8550_pwm 3 40000>;
+		fan-supply = <&vreg_l16b_2p8>;
+
+		#cooling-cells = <2>;
+		/* state 0 off, then 16/27/39/55/75/100 % of the 25 kHz period */
+		cooling-levels = <0 40 70 100 140 190 255>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&fan_pwm_default &fan_tach_default>;
+	};
+};
+
+/* Fan curve off the first CPU cluster sensor, matching the other SM8550 handhelds. */
+&{/thermal-zones/cpuss0-thermal/trips} {
+	fan_trip0: fan-trip0 { temperature = <45000>; hysteresis = <3000>; type = "active"; };
+	fan_trip1: fan-trip1 { temperature = <52000>; hysteresis = <3000>; type = "active"; };
+	fan_trip2: fan-trip2 { temperature = <60000>; hysteresis = <3000>; type = "active"; };
+	fan_trip3: fan-trip3 { temperature = <68000>; hysteresis = <3000>; type = "active"; };
+	fan_trip4: fan-trip4 { temperature = <76000>; hysteresis = <3000>; type = "active"; };
+	fan_trip5: fan-trip5 { temperature = <84000>; hysteresis = <3000>; type = "active"; };
+};
+
+&{/thermal-zones/cpuss0-thermal} {
+	cooling-maps {
+		fan-map0 { trip = <&fan_trip0>; cooling-device = <&fan 1 1>; };
+		fan-map1 { trip = <&fan_trip1>; cooling-device = <&fan 2 2>; };
+		fan-map2 { trip = <&fan_trip2>; cooling-device = <&fan 3 3>; };
+		fan-map3 { trip = <&fan_trip3>; cooling-device = <&fan 4 4>; };
+		fan-map4 { trip = <&fan_trip4>; cooling-device = <&fan 5 5>; };
+		fan-map5 { trip = <&fan_trip5>; cooling-device = <&fan 6 6>; };
+	};
+};
+
+/*
+ * Built-in stereo speakers: dual NXP TFA9873+ SmartPAs on qupv3_hub_i2c4.
+ * reset-polarity in the vendor overlay is 1, which the NXP driver treats as
+ * "assert high", hence GPIO_ACTIVE_HIGH.
+ */
+&i2c_hub_4 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	spk_amp_left: speaker-amp@34 {
+		compatible = "nxp,tfa9874";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "SPK_L";
+	};
+
+	spk_amp_right: speaker-amp@35 {
+		compatible = "nxp,tfa9874";
+		reg = <0x35>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "SPK_R";
+	};
+};
+
+/* PRIMARY MI2S leaves the SoC on main TLMM i2s0 pads (gpio126-129, vendor msm_cdc_pinctrl_pri). */
+&tlmm {
+	i2s0_default: i2s0-default-state {
+		sck-pins {
+			pins = "gpio126";
+			function = "i2s0_sck";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		data0-pins {
+			pins = "gpio127";
+			function = "i2s0_data0";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		data1-pins {
+			pins = "gpio128";
+			function = "i2s0_data1";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		ws-pins {
+			pins = "gpio129";
+			function = "i2s0_ws";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+	};
+};
+
+/* Unused on NX729J (kept only if needed for LPASS LPI reference). */
+&lpass_tlmm {
+	lpi_i2s3_active: lpi-i2s3-active-state {
+		sck-pins {
+			pins = "gpio12";
+			function = "i2s3_clk";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		ws-pins {
+			pins = "gpio13";
+			function = "i2s3_ws";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		data0-pins {
+			pins = "gpio17";
+			function = "i2s3_data";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		data1-pins {
+			pins = "gpio18";
+			function = "i2s3_data";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+	};
+};

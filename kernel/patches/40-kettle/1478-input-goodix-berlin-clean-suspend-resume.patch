@@ -1,0 +1,38 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] input: goodix-berlin: release active contacts on suspend and clear status on resume
+
+goodix_berlin_suspend() powers the controller down without releasing active
+multi-touch slots, which can leave phantom contacts stuck down in libinput
+across s2idle sleep. goodix_berlin_resume() also unmasks the edge-triggered
+IRQ without clearing any pending boot/status byte at touch_data_addr.
+
+Flush active MT slots via goodix_berlin_report_state(cd, 0) on suspend
+(INPUT_MT_DROP_UNUSED lifts all active slots) and write 0 to
+cd->touch_data_addr before enable_irq() on resume.
+
+---
+ drivers/input/touchscreen/goodix_berlin_core.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/input/touchscreen/goodix_berlin_core.c b/drivers/input/touchscreen/goodix_berlin_core.c
+index 1111111..2222222 100644
+--- a/drivers/input/touchscreen/goodix_berlin_core.c
++++ b/drivers/input/touchscreen/goodix_berlin_core.c
+@@ -653,6 +653,7 @@ static int goodix_berlin_suspend(struct device *dev)
+ 
+ 	disable_irq(cd->irq);
+ 	goodix_berlin_power_off(cd);
++	goodix_berlin_report_state(cd, 0);
+ 
+ 	return 0;
+ }
+@@ -666,6 +667,7 @@ static int goodix_berlin_resume(struct device *dev)
+ 	if (error)
+ 		return error;
+ 
++	regmap_write(cd->regmap, cd->touch_data_addr, 0);
+ 	enable_irq(cd->irq);
+ 
+ 	return 0;
+-- 
+2.43.0

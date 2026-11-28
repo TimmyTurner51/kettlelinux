@@ -1,0 +1,40 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] power: supply: qcom_battmgr: ignore the vendor 0x101 message
+
+The NX729J's ADSP charger firmware (Nubia's, signed for the phone) sends
+pmic-glink battmgr messages with opcode 0x101 unprompted: 44 in the minute
+after the ADSP starts, which is when the driver makes its first reads, and
+one now and then after. qcom_battmgr_sm8350_callback() has no case for it,
+so each one logged "unknown message 0x101" and then fell through to
+complete(&battmgr->ack), the completion a property request waits on: a read
+in flight could return before its own reply, with the previous values.
+
+Drop the message before dispatch.
+
+--- a/drivers/power/supply/qcom_battmgr.c	2026-11-22 20:48:43.779692821 -0600
++++ b/drivers/power/supply/qcom_battmgr.c	2026-11-22 20:48:43.795692817 -0600
+@@ -32,6 +32,8 @@
+ #define BATTMGR_REQUEST_NOTIFICATION	0x4
+ 
+ #define BATTMGR_NOTIFICATION		0x7
++/* sent unprompted by some vendors' charger firmware; see qcom_battmgr_callback() */
++#define BATTMGR_VENDOR_NOTIFICATION	0x101
+ #define NOTIF_BAT_PROPERTY		0x30
+ #define NOTIF_USB_PROPERTY		0x32
+ #define NOTIF_WLS_PROPERTY		0x34
+@@ -1637,6 +1639,15 @@
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
++	/*
++	 * Nubia's charger firmware (RedMagic 8S Pro) sends opcode 0x101 unasked, in a
++	 * burst while it starts and now and then after. It answers no request, and the
++	 * response handlers below end in complete(&battmgr->ack): passed on, it would
++	 * end a waiting property read before its real reply arrived, with stale values.
++	 */
++	if (opcode == BATTMGR_VENDOR_NOTIFICATION)
++		return;
++
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
+ 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||

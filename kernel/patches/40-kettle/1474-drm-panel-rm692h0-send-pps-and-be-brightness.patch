@@ -1,0 +1,47 @@
+--- a/drivers/gpu/drm/panel/panel-raydium-rm692h0.c	2026-11-22 17:41:05.322702456 -0600
++++ b/drivers/gpu/drm/panel/panel-raydium-rm692h0.c	2026-11-22 17:41:05.334702454 -0600
+@@ -288,7 +288,7 @@
+ 	if (bd->props.power != BACKLIGHT_POWER_ON)
+ 		brightness = 0;
+ 
+-	return mipi_dsi_dcs_set_display_brightness(ctx->dsi, brightness);
++	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+ }
+ 
+ static const struct backlight_ops rm692h0_bl_ops = {
+@@ -299,6 +299,7 @@
+ {
+ 	struct rm692h0_panel *ctx = to_rm692h0_panel(panel);
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	struct drm_dsc_picture_parameter_set pps;
+ 	int ret;
+ 
+ 	if (ctx->prepared)
+@@ -311,6 +312,17 @@
+ 	rm692h0_reset(ctx);
+ 
+ 	rm692h0_on(&dsi_ctx);
++
++	/*
++	 * The reset above clears the PPS the boot firmware loaded, and the vendor on sequence
++	 * carries none (its display stack sends the PPS separately), so without this the panel
++	 * has no parameters to decode the DSC stream with and stays dark.
++	 */
++	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
++	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
++	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true, MIPI_DSI_COMPRESSION_DSC, 0);
++	mipi_dsi_msleep(&dsi_ctx, 28);
++
+ 	if (dsi_ctx.accum_err) {
+ 		ret = dsi_ctx.accum_err;
+ 		goto err;
+@@ -453,7 +465,8 @@
+ 	 * and so userspace can dim it.
+ 	 */
+ 	props.type = BACKLIGHT_RAW;
+-	props.max_brightness = 0x7ff;
++	/* qcom,mdss-dsi-bl-max-level; the panel takes the value big-endian (bl-inverted-dbv). */
++	props.max_brightness = 0xdbb;
+ 	props.brightness = 0x7ff;
+ 
+ 	ctx->bl = devm_backlight_device_register(dev, "rm692h0", dev, ctx,

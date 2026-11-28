@@ -1,0 +1,79 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] init: optional deadline for reaching /init
+
+A boot that stalls inside kernel_init (an initcall, deferred probe, async
+work, initramfs unpacking) in an interruptible or killable wait trips
+neither the soft-lockup nor the hung-task detector, so it never panics, the
+warm reset never happens and the ramoops console is never harvested.
+
+kettle_init_deadline=SECS arms a timer at the start of kernel_init. If
+/init has not been started when it expires, every task's stack and every
+CPU's backtrace go to the console and the kernel panics, so panic=N with
+reboot=warm preserves the record. The timer is cancelled immediately before
+the first init is executed. Unset or 0 leaves boot unchanged.
+
+---
+--- a/init/main.c	2026-11-22 16:46:03.603358654 -0600
++++ b/init/main.c	2026-11-22 16:46:03.615358651 -0600
+@@ -34,6 +34,8 @@
+ #include <linux/nmi.h>
+ #include <linux/percpu.h>
+ #include <linux/kmod.h>
++#include <linux/sched/debug.h>
++#include <linux/timer.h>
+ #include <linux/kprobes.h>
+ #include <linux/kmsan.h>
+ #include <linux/ksysfs.h>
+@@ -1551,6 +1553,28 @@
+ 	free_initmem_default(POISON_FREE_INITMEM);
+ }
+ 
++static unsigned int kettle_init_deadline;
++static struct timer_list kettle_init_timer;
++
++static int __init kettle_init_deadline_setup(char *str)
++{
++	return kstrtouint(str, 0, &kettle_init_deadline) == 0;
++}
++__setup("kettle_init_deadline=", kettle_init_deadline_setup);
++
++/*
++ * Runs from the timer softirq, so it still fires while kernel_init is stuck in
++ * an interruptible or killable wait that the hung-task detector ignores.
++ */
++static void kettle_init_deadline_fn(struct timer_list *t)
++{
++	pr_emerg("kettle-deadline: /init not started after %us, dumping all tasks\n",
++		 kettle_init_deadline);
++	show_state_filter(0);
++	trigger_all_cpu_backtrace();
++	panic("kettle-deadline: /init not started after %us", kettle_init_deadline);
++}
++
+ static int __ref kernel_init(void *unused)
+ {
+ 	int ret;
+@@ -1562,6 +1586,13 @@
+ 	 */
+ 	wait_for_completion(&kthreadd_done);
+ 
++	if (kettle_init_deadline) {
++		timer_setup(&kettle_init_timer, kettle_init_deadline_fn, 0);
++		mod_timer(&kettle_init_timer, jiffies + kettle_init_deadline * HZ);
++		pr_info("kettle-deadline: armed, %us to reach /init\n",
++			kettle_init_deadline);
++	}
++
+ 	kernel_init_freeable();
+ 	/* need to finish all async __init code before freeing the memory */
+ 	async_synchronize_full();
+@@ -1587,6 +1618,9 @@
+ 
+ 	do_sysctl_args();
+ 
++	if (kettle_init_deadline && timer_delete_sync(&kettle_init_timer))
++		pr_info("kettle-deadline: reached /init, cancelled\n");
++
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)

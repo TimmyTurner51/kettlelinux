@@ -1,0 +1,295 @@
+From: Kettle Linux <kettle@localhost>
+Subject: [PATCH] drm/panel: rm692h0: expose 60, 90, and 120 Hz modes
+
+Expose all three refresh-rate timings defined in the RedMagic 8S Pro
+(nx729j) stock DTBO panel node (qcom,mdss_dsi_bf068_rm692h0_6p97_magic_dsc_cmd):
+
+  timing@0 (60 Hz):  1116x2480, hfp=248 hpw=8 hbp=336, clk=261528 kHz, reg 0xbd=0x00
+  timing@1 (90 Hz):  1116x2480, hfp=248 hpw=8 hbp=336, clk=392293 kHz, reg 0xbd=0x06
+  timing@2 (120 Hz): 1116x2480, hfp=26  hpw=8 hbp=76,  clk=375450 kHz, reg 0xbd=0x05
+
+Select the active refresh rate from the CRTC state during prepare()
+(following panel-chipone-icna35xx.c) and send the matching vendor page
+0x40 reg 0xbd plus page 0x5a / 0x5b timing/emission tables for 90 and
+120 Hz. 60 Hz remains the preferred boot mode.
+
+---
+--- a/drivers/gpu/drm/panel/panel-raydium-rm692h0.c	2026-11-25 17:59:09.108561640 -0600
++++ b/drivers/gpu/drm/panel/panel-raydium-rm692h0.c	2026-11-25 17:59:09.108561640 -0600
+@@ -19,19 +19,15 @@
+ 
+ #include <drm/display/drm_dsc.h>
+ #include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+ 
+-#define RM692H0_HFP 248
+-#define RM692H0_HBP 336
+-#define RM692H0_HSYNC 8
+-#define RM692H0_VFP 56
+-#define RM692H0_VBP 8
+-#define RM692H0_VSYNC 8
+-
+ struct rm692h0_panel {
+ 	struct drm_panel panel;
++	struct drm_connector *connector;
+ 	struct mipi_dsi_device *dsi;
+ 	struct drm_dsc_config dsc;
+ 	struct regulator_bulk_data supplies[4];
+@@ -40,11 +36,82 @@
+ 	bool prepared;
+ };
+ 
++/*
++ * Vendor DTBO (qcom,mdss_dsi_bf068_rm692h0_6p97_magic_dsc_cmd):
++ *   timing@0: 60 Hz  (hfp=248, hpw=8, hbp=336 -> htotal=1708; vtotal=2552)
++ *   timing@1: 90 Hz  (hfp=248, hpw=8, hbp=336 -> htotal=1708; vtotal=2552)
++ *   timing@2: 120 Hz (hfp=26,  hpw=8, hbp=76  -> htotal=1226; vtotal=2552)
++ */
++static const struct drm_display_mode rm692h0_modes[] = {
++	{
++		/* 60 Hz (timing@0) */
++		.clock		= 261528,
++		.hdisplay	= 1116,
++		.hsync_start	= 1116 + 248,
++		.hsync_end	= 1116 + 248 + 8,
++		.htotal		= 1116 + 248 + 8 + 336,
++		.vdisplay	= 2480,
++		.vsync_start	= 2480 + 56,
++		.vsync_end	= 2480 + 56 + 8,
++		.vtotal		= 2480 + 56 + 8 + 8,
++		.width_mm	= 71,
++		.height_mm	= 157,
++	},
++	{
++		/* 90 Hz (timing@1) */
++		.clock		= 392293,
++		.hdisplay	= 1116,
++		.hsync_start	= 1116 + 248,
++		.hsync_end	= 1116 + 248 + 8,
++		.htotal		= 1116 + 248 + 8 + 336,
++		.vdisplay	= 2480,
++		.vsync_start	= 2480 + 56,
++		.vsync_end	= 2480 + 56 + 8,
++		.vtotal		= 2480 + 56 + 8 + 8,
++		.width_mm	= 71,
++		.height_mm	= 157,
++	},
++	{
++		/* 120 Hz (timing@2) */
++		.clock		= 375450,
++		.hdisplay	= 1116,
++		.hsync_start	= 1116 + 26,
++		.hsync_end	= 1116 + 26 + 8,
++		.htotal		= 1116 + 26 + 8 + 76,
++		.vdisplay	= 2480,
++		.vsync_start	= 2480 + 56,
++		.vsync_end	= 2480 + 56 + 8,
++		.vtotal		= 2480 + 56 + 8 + 8,
++		.width_mm	= 71,
++		.height_mm	= 157,
++	},
++};
++
+ static inline struct rm692h0_panel *to_rm692h0_panel(struct drm_panel *panel)
+ {
+ 	return container_of(panel, struct rm692h0_panel, panel);
+ }
+ 
++static int rm692h0_get_current_mode(struct rm692h0_panel *ctx)
++{
++	struct drm_connector *connector = ctx->connector;
++	struct drm_crtc_state *crtc_state;
++	int i;
++
++	if (!connector || !connector->state || !connector->state->crtc)
++		return 0;
++
++	crtc_state = connector->state->crtc->state;
++
++	for (i = 0; i < ARRAY_SIZE(rm692h0_modes); i++) {
++		if (drm_mode_match(&crtc_state->mode, &rm692h0_modes[i],
++				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
++			return i;
++	}
++
++	return 0;
++}
++
+ /* Reset pulse, matching qcom,mdss-dsi-reset-sequence = <1 10 0 10 1 40>. */
+ static void rm692h0_reset(struct rm692h0_panel *ctx)
+ {
+@@ -56,7 +123,7 @@
+ 	usleep_range(40000, 41000);
+ }
+ 
+-static void rm692h0_on(struct mipi_dsi_multi_context *dsi_ctx)
++static void rm692h0_on(struct mipi_dsi_multi_context *dsi_ctx, int vrefresh)
+ {
+ 	dsi_ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+ 
+@@ -71,7 +138,12 @@
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbe, 0xc9);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbf, 0x11);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xc0, 0xc9);
+-	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbd, 0x00);
++	if (vrefresh == 120)
++		mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbd, 0x05);
++	else if (vrefresh == 90)
++		mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbd, 0x06);
++	else
++		mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xbd, 0x00);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xb3, 0x7f);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xfe, 0x00);
+@@ -233,6 +305,77 @@
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xa9, 0x00);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xaa, 0x00);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xa0, 0xa0);
++	if (vrefresh == 120) {
++		/* timing@2 (120 Hz) page 0x5a / 0x5b parameters from vendor on-command */
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x5a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x49, 0x0f, 0x08, 0x04, 0x00, 0x06, 0x06, 0x06, 0x06, 0x06, 0x04);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x55, 0x10, 0x10);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x58, 0x05, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5e, 0x0f, 0x0f, 0x0f, 0x0a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x66, 0x10, 0x10, 0x10);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6e, 0x05, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x76, 0x05, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7e, 0x05, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x92, 0x72, 0x45, 0x25);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x99, 0x7f, 0x40, 0x0f, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9e, 0x30, 0x10, 0x3d);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa2, 0x1d, 0x09);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa7, 0x27);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa9, 0x27, 0x1a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xac, 0x04);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x20, 0x10, 0x0a, 0x0d, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb8, 0x12, 0x12, 0x0d, 0x03, 0x02);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc0, 0x0e, 0x0e, 0x09, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc8, 0x0b, 0x0b, 0x07);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xea, 0x1f);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x5b);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2b, 0x7a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2d, 0x45);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2f, 0x32);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x31, 0x60, 0x1f, 0x60, 0x60, 0x60, 0x37, 0x18, 0x0f, 0x0a, 0x30, 0x30, 0x2b);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x3d, 0x1f);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x3f, 0x0f, 0x07, 0x02, 0x01, 0x1b, 0x1b, 0x1b, 0x0e, 0x06, 0x02);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x4b, 0x13, 0x13, 0x0d, 0x09);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x50, 0x01);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x12, 0x12, 0x0b, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x58, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5c, 0x0b, 0x0d, 0x08, 0x04, 0x02);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5c, 0x0b, 0x00, 0x08, 0x04, 0x02);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x64, 0x09, 0x09, 0x06, 0x02);
++	} else if (vrefresh == 90) {
++		/* timing@1 (90 Hz) page 0x5a / 0x5b parameters from vendor timing-switch-command */
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x5a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x49, 0x0f, 0x08, 0x04, 0x00, 0x06, 0x06, 0x06, 0x06, 0x06, 0x04);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x55, 0x03, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x58, 0x03, 0x03, 0x0f, 0x0f, 0x0f, 0x0a, 0x10, 0x10, 0x10);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6e, 0x0a, 0x0a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x76, 0x0a, 0x0a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7e, 0x0a, 0x0a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x92, 0x7f, 0x3a, 0x25);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x99, 0x2d, 0x30, 0x0f, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9e, 0x20, 0x20, 0x20);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa2, 0x25, 0x0e);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa7, 0x10);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa9, 0x10, 0x15);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xac, 0x00);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x08, 0x08, 0x0a, 0x05, 0x03);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb8, 0x0f, 0x0f, 0x0d, 0x03, 0x00);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc0, 0x0a, 0x0a, 0x06, 0x01);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc8, 0x09, 0x09, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xea, 0x16);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x5b);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2b, 0x6a);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2d, 0x3f);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x2f, 0x2f, 0x7a, 0x3f, 0x3f, 0x38, 0x2f, 0x30, 0x15, 0x0a, 0x0a, 0x25, 0x25, 0x1b);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x3d, 0x1f);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x3f, 0x0f, 0x07, 0x02, 0x01, 0x1a, 0x1a, 0x16, 0x0a, 0x04, 0x01);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x4b, 0x08, 0x08, 0x09, 0x06);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x50, 0x00);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x0c, 0x0c, 0x0a, 0x05);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x58, 0x01);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5c, 0x08, 0x08, 0x06, 0x02, 0x01);
++		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x64, 0x07, 0x07, 0x04, 0x02);
++	}
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xfe, 0x40);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0x24, 0x54);
+ 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xa9, 0x14);
+@@ -309,9 +452,14 @@
+ 	if (ret)
+ 		return ret;
+ 
++	int cur_mode = rm692h0_get_current_mode(ctx);
++	int vrefresh = drm_mode_vrefresh(&rm692h0_modes[cur_mode]);
++
++	dev_info(&ctx->dsi->dev, "initializing panel at %d Hz\n", vrefresh);
++
+ 	rm692h0_reset(ctx);
+ 
+-	rm692h0_on(&dsi_ctx);
++	rm692h0_on(&dsi_ctx, vrefresh);
+ 
+ 	/*
+ 	 * The reset above clears the PPS the boot firmware loaded, and the vendor on sequence
+@@ -373,34 +521,31 @@
+ 	return 0;
+ }
+ 
+-static const struct drm_display_mode rm692h0_mode = {
+-	.clock		= 261528,
+-	.hdisplay	= 1116,
+-	.hsync_start	= 1364,
+-	.hsync_end	= 1372,
+-	.htotal		= 1708,
+-	.vdisplay	= 2480,
+-	.vsync_start	= 2536,
+-	.vsync_end	= 2544,
+-	.vtotal		= 2552,
+-	.width_mm	= 71,
+-	.height_mm	= 157,
+-};
+-
+ static int rm692h0_get_modes(struct drm_panel *panel,
+ 			     struct drm_connector *connector)
+ {
+-	struct drm_display_mode *mode;
++	struct rm692h0_panel *ctx = to_rm692h0_panel(panel);
++	int i;
+ 
+-	mode = drm_mode_duplicate(connector->dev, &rm692h0_mode);
+-	if (!mode)
+-		return -ENOMEM;
++	for (i = 0; i < ARRAY_SIZE(rm692h0_modes); i++) {
++		struct drm_display_mode *mode;
++
++		mode = drm_mode_duplicate(connector->dev, &rm692h0_modes[i]);
++		if (!mode)
++			return -ENOMEM;
++
++		drm_mode_set_name(mode);
++		mode->type = DRM_MODE_TYPE_DRIVER;
++		if (i == 0)
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++		drm_mode_probed_add(connector, mode);
++	}
+ 
+-	drm_mode_set_name(mode);
+-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+-	drm_mode_probed_add(connector, mode);
++	connector->display_info.width_mm = rm692h0_modes[0].width_mm;
++	connector->display_info.height_mm = rm692h0_modes[0].height_mm;
++	ctx->connector = connector;
+ 
+-	return 1;
++	return ARRAY_SIZE(rm692h0_modes);
+ }
+ 
+ static const struct drm_panel_funcs rm692h0_panel_funcs = {
