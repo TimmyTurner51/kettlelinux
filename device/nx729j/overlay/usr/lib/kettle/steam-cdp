@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# Minimal Chrome DevTools client for Steam's CEF (loopback port 8080), standard library only.
+# Usage: steam-cdp TARGET_TITLE 'javascript expression'   (TARGET_TITLE: e.g. SharedJSContext)
+import base64, json, os, socket, struct, sys, urllib.parse, urllib.request
+
+PORT = 8080
+# Steam clients from November 2026 listen on [::1] only, despite --remote-debugging-address=127.0.0.1
+HOSTS = ('127.0.0.1', '::1')
+
+def ws_connect(url, h):
+    u = urllib.parse.urlsplit(url)
+    path = u.path + (('?' + u.query) if u.query else '')
+    s = socket.create_connection((h, u.port or PORT), timeout=15)
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall((f'GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+               f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+    resp = b''
+    while b'\r\n\r\n' not in resp:
+        resp += s.recv(4096)
+    if b' 101 ' not in resp.split(b'\r\n')[0]:
+        sys.exit('websocket handshake failed: ' + resp.split(b'\r\n')[0].decode())
+    return s
+
+def ws_send(s, text):
+    data = text.encode()
+    hdr = bytearray([0x81])
+    n = len(data)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr += bytes([0x80 | 126]) + struct.pack('>H', n)
+    else:
+        hdr += bytes([0x80 | 127]) + struct.pack('>Q', n)
+    mask = os.urandom(4)
+    s.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+def recv_exact(s, n):
+    b = b''
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise EOFError
+        b += c
+    return b
+
+def ws_recv(s):
+    msg = b''
+    while True:
+        b0, b1 = recv_exact(s, 2)
+        n = b1 & 0x7f
+        if n == 126:
+            n = struct.unpack('>H', recv_exact(s, 2))[0]
+        elif n == 127:
+            n = struct.unpack('>Q', recv_exact(s, 8))[0]
+        payload = recv_exact(s, n)
+        if b0 & 0x0f in (1, 0):
+            msg += payload
+            if b0 & 0x80:
+                return msg.decode()
+
+def main():
+    title, expr = sys.argv[1], sys.argv[2]
+    for h in HOSTS:
+        try:
+            netloc = f'[{h}]' if ':' in h else h
+            targets = json.load(urllib.request.urlopen(f'http://{netloc}:{PORT}/json', timeout=5))
+            break
+        except OSError as e:
+            err = e
+    else:
+        sys.exit(f'no CEF debugging port on {HOSTS}: {err}')
+    t = next((t for t in targets if t.get('title') == title), None) or \
+        next((t for t in targets if title in t.get('title', '')), None)
+    if not t:
+        sys.exit('no target %r; have: %s' % (title, [x.get('title') for x in targets]))
+    s = ws_connect(t['webSocketDebuggerUrl'], h)
+    ws_send(s, json.dumps({'id': 1, 'method': 'Runtime.evaluate', 'params': {
+        'expression': expr, 'returnByValue': True, 'awaitPromise': True}}))
+    while True:
+        m = json.loads(ws_recv(s))
+        if m.get('id') == 1:
+            r = m.get('result', {})
+            if 'exceptionDetails' in r:
+                print('EXCEPTION:', r['exceptionDetails'].get('exception', {}).get('description') or r['exceptionDetails'])
+            else:
+                v = r.get('result', {})
+                print(json.dumps(v.get('value'), indent=1) if 'value' in v else v)
+            return
+
+main()

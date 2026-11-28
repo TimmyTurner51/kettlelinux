@@ -1,0 +1,12 @@
+[Unit]
+Description=Toggle Steam Quick Access menu from the RedMagic Game-Mode switch
+PartOf=gamescope-session.target
+After=gamescope-session.service steam.service
+
+[Service]
+ExecStart=/usr/lib/kettle/gameswitch-qam
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=gamescope-session.target

@@ -1,0 +1,2 @@
+# usb0 is kettle-usb-agent's USB network link (profile kettle-usb): NetworkManager must manage it.
+SUBSYSTEM=="net", KERNEL=="usb0", ENV{NM_UNMANAGED}="0"

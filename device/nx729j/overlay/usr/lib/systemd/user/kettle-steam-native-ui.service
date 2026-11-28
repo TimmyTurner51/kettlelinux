@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep Steam's Game Mode UI at the panel's own 2480x1116
+After=steam.service
+BindsTo=steam.service
+
+[Service]
+ExecStart=/usr/lib/kettle/steam-native-ui
+Restart=on-failure
+
+[Install]
+WantedBy=steam.service

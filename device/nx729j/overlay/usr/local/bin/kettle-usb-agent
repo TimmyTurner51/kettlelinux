@@ -1,0 +1,143 @@
+#!/bin/bash
+# Present a serial console and a network link on the phone's single USB-C port.
+#
+# Why this exists: the device must be testable with no button presses. The red ABV
+# prompt needs one press, Wi-Fi may not be configured yet, and a dock is not
+# guaranteed. A USB gadget gives two independent channels from the moment the unit
+# runs:
+#
+#   acm -> /dev/ttyGS0   a login console; works with no IP stack on either side
+#   ncm -> usb0          a point-to-point link; NetworkManager serves DHCP so the
+#                        host can just `ssh kettle@<gateway addr>`
+#
+# Both are built into the kernel (usb-agent.config: CONFIG_USB_CONFIGFS_ACM,
+# CONFIG_USB_CONFIGFS_NCM), so no module load is needed.
+#
+# Safe to run repeatedly: it tears down a previous instance first, and it is a
+# no-op on hardware with no UDC (a U-Boot handheld, or a kernel without gadget).
+set -u
+
+CFG=/sys/kernel/config/usb_gadget/kettle
+SERIAL="$(tr -d '\0' </sys/class/dmi/id/product_serial 2>/dev/null || true)"
+[ -n "${SERIAL:-}" ] || SERIAL="$(cat /proc/sys/kernel/hostname 2>/dev/null || echo kettle)"
+
+log() { printf 'kettle-usb-agent: %s\n' "$*"; }
+
+# A UDC appears only once dwc3 has probed; at early boot it may be a moment away.
+wait_udc() {
+    local i
+    for i in $(seq 1 100); do
+        local udc
+        udc="$(ls -1 /sys/class/udc 2>/dev/null | head -1)"
+        [ -n "$udc" ] && { echo "$udc"; return 0; }
+        sleep 0.2
+    done
+    return 1
+}
+
+# The port is dual-role. Put it in device mode if a role switch is exposed, else
+# trust the default (Mu/ACPI may already have selected peripheral).
+set_device_role() {
+    local r
+    for r in /sys/class/usb_role/*/role; do
+        [ -e "$r" ] || continue
+        case "$(cat "$r" 2>/dev/null)" in
+            device) ;;
+            *)
+                if echo device >"$r" 2>/dev/null; then
+                    log "role $r -> device"
+                else
+                    log "could not set $r (leaving as is)"
+                fi
+                ;;
+        esac
+    done
+}
+
+teardown() {
+    [ -d "$CFG" ] || return 0
+    echo '' >"$CFG/UDC" 2>/dev/null
+    # symlinks before their targets, or configfs refuses the rmdir
+    rm -f "$CFG"/configs/*/acm.* "$CFG"/configs/*/ncm.* 2>/dev/null
+    rmdir "$CFG"/configs/*/strings/* 2>/dev/null
+    rmdir "$CFG"/configs/* 2>/dev/null
+    rmdir "$CFG"/functions/acm.* "$CFG"/functions/ncm.* 2>/dev/null
+    rmdir "$CFG"/strings/* 2>/dev/null
+    rmdir "$CFG" 2>/dev/null
+}
+
+if ! mountpoint -q /sys/kernel/config; then
+    mount -t configfs none /sys/kernel/config || { log "no configfs"; exit 0; }
+fi
+# No gadget support (or no controller): nothing to do, and not an error worth
+# failing the unit over.
+grep -qw gadget /proc/modules 2>/dev/null || [ -d /sys/kernel/config/usb_gadget ] ||
+    { log "kernel has no USB gadget support"; exit 0; }
+
+set_device_role
+udc="$(wait_udc)" || { log "no UDC present; not a USB-peripheral port"; exit 0; }
+log "UDC: $udc"
+
+teardown
+mkdir -p "$CFG" || exit 1
+cd "$CFG" || exit 1
+
+# 1d6b:0104 is the Linux Foundation "Multifunction Composite Gadget" id.
+echo 0x1d6b >idVendor
+echo 0x0104 >idProduct
+echo 0x0100 >bcdDevice
+echo 0x0200 >bcdUSB
+
+mkdir -p strings/0x409
+printf '%s' "$SERIAL"      >strings/0x409/serialnumber
+printf '%s' 'Kettle'       >strings/0x409/manufacturer
+printf '%s' 'Kettle Linux' >strings/0x409/product
+
+mkdir -p configs/c.1
+mkdir -p configs/c.1/strings/0x409
+printf '%s' 'acm+ncm' >configs/c.1/strings/0x409/configuration
+echo 250 >configs/c.1/MaxPower
+
+mkdir -p functions/acm.gs0
+mkdir -p functions/ncm.usb0
+# A stable host-side MAC: some hosts cache the peer's MAC per port, and a random
+# one makes the NetworkManager profile look new on every boot.
+if [ -w functions/ncm.usb0/host_addr ]; then
+    echo '02:4b:65:74:74:01' >functions/ncm.usb0/host_addr
+    echo '02:4b:65:74:74:02' >functions/ncm.usb0/dev_addr
+fi
+
+ln -sf functions/acm.gs0 configs/c.1/acm.gs0
+ln -sf functions/ncm.usb0 configs/c.1/ncm.usb0
+
+echo "$udc" >UDC || { log "failed to bind UDC"; exit 1; }
+log "bound to $udc"
+
+# Let the host finish enumerating before the link is addressed.
+sleep 1
+
+# usb0 gets a shared (DHCP-serving) IPv4 profile: the host then needs no manual
+# configuration at all. nmcli is used instead of shipping a keyfile because
+# NetworkManager ignores keyfiles that are not mode 0600, which is easy to lose
+# through a tar/git round trip.
+if command -v nmcli >/dev/null 2>&1; then
+    for _ in $(seq 1 50); do ip link show usb0 >/dev/null 2>&1 && break; sleep 0.2; done
+    if ip link show usb0 >/dev/null 2>&1; then
+        if ! nmcli -t -f NAME connection show 2>/dev/null | grep -qx kettle-usb; then
+            nmcli connection add type ethernet ifname usb0 con-name kettle-usb \
+                ipv4.method shared ipv6.method ignore \
+                connection.autoconnect yes >/dev/null 2>&1 &&
+                log "created NetworkManager profile kettle-usb (ipv4 shared)"
+        else
+            nmcli connection up kettle-usb >/dev/null 2>&1 ||
+                log "kettle-usb profile exists but did not come up"
+        fi
+    else
+        log "usb0 did not appear (ncm function unbound?)"
+    fi
+else
+    log "no nmcli; set an address on usb0 by hand"
+fi
+
+log 'ready: /dev/ttyGS0 console, usb0 network'
+exit 0

@@ -1,0 +1,23 @@
+[Unit]
+Description=USB agent control channel (CDC-ACM console + NCM network)
+Documentation=file:///usr/lib/kettle/device.conf
+# After the gadget controller has probed, before anything a human would need to
+# reach the device. Not ordered against NetworkManager: the script asks nmcli for
+# the usb0 profile itself, and retries briefly if the link is late.
+After=sys-kernel-config.mount
+Wants=systemd-modules-load.service
+# The console is only useful once the gadget exists, so pull it in here.
+Wants=serial-getty@ttyGS0.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/kettle-usb-agent
+# A failure here must never hold up the graphical target: without it the device
+# still boots, it is just unreachable over the cable.
+SuccessExitStatus=0
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

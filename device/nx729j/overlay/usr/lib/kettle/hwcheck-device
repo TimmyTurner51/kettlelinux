@@ -1,0 +1,5 @@
+# The RedMagic 8S Pro's own checks, sourced by kettle-hwcheck's summary (chk NAME COMMAND...)
+chk "panel (DSI, 1116x2480)"   bash -c 'for c in /sys/class/drm/card*-DSI-*; do [ "$(cat $c/status)" = connected ] && echo -n "${c##*/card[0-9]-} $(head -1 $c/modes)  "; done'
+chk "game-mode switch"         bash -c 'grep -m1 "^N:.*gpio-keys-gameswitch" /proc/bus/input/devices'
+chk "cooling fan (pwmfan)"     bash -c 'grep -l pwmfan /sys/class/hwmon/hwmon*/name'
+chk "audio (WCD9385)"          bash -c 'grep -m1 -E "Nubia-NX729J|RedMagic" /proc/asound/cards'

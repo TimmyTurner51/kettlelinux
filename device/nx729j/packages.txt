@@ -1,0 +1,15 @@
+# The RedMagic's own packages, added to image/packages.txt (built by us, packages/).
+#
+# kettle-firmware-nx729j: GPU, video, ADSP, AudioReach topology, Wi-Fi and Bluetooth firmware.
+# Its signed GPU/video/ADSP images come from Nubia's stock software: run
+# packages/kettle-firmware-nx729j/extract-stock.sh on the stock EDL package before building it.
+#
+# kettle-ucm-nx729j: ALSA UCM2 profile for the WCD9385 3.5 mm headphone jack and headset mic.
+#
+# kettle-motion: ADSP Sensor Core IMU bridge (libssc + hexagonrpcd) for Steam Input gyro.
+#
+# Unlike device/odin2portal there is no u-boot-ayn line: this device boots
+# through Mu-Silicium in boot_a, and its loader is not U-Boot.
+kettle-firmware-nx729j
+kettle-ucm-nx729j
+kettle-motion

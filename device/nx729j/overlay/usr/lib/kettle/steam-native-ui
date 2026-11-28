@@ -1,0 +1,77 @@
+#!/bin/bash
+# Steam caps the Game Mode UI of any screen larger than 1920x1080 to 1920x1080 (1920x1200 for
+# 16:10) through DisplayManager.SetGamescopeInternalResolution, so the RedMagic's 20:9 2480x1116
+# panel got a pillarboxed 16:9 UI. Over Steam's CEF debugging port (127.0.0.1:8080, which
+# run-steam enables), force 2480x1116 ONLY when running on the internal panel; when an external
+# DisplayPort/HDMI monitor is connected, let Steam use the external display's own aspect ratio
+# and resolution instead of forcing 2480x1116.
+W=${KETTLE_STEAM_UI_WIDTH:-2480} H=${KETTLE_STEAM_UI_HEIGHT:-1116}
+
+ext_connected() {
+  local s
+  for s in /sys/class/drm/card*-DP-*/status /sys/class/drm/card*-HDMI-*/status; do
+    [ -r "$s" ] && [ "$(cat "$s" 2>/dev/null)" = "connected" ] && return 0
+  done
+  return 1
+}
+
+ext_mode() {
+  local s m w h
+  for s in /sys/class/drm/card*-DP-*/status /sys/class/drm/card*-HDMI-*/status; do
+    [ -r "$s" ] || continue
+    [ "$(cat "$s" 2>/dev/null)" = "connected" ] || continue
+    m=$(head -n1 "${s%/status}/modes" 2>/dev/null || true)
+    if [[ "$m" =~ ^([0-9]+)x([0-9]+) ]]; then
+      w=${BASH_REMATCH[1]}
+      h=${BASH_REMATCH[2]}
+      if [ "$w" -gt 2560 ]; then
+        w=1920; h=$(( h * 1920 / ${BASH_REMATCH[1]} ))
+      fi
+      echo "$w $h"
+      return 0
+    fi
+  done
+  echo "1920 1080"
+}
+
+last=
+last_ext=-1
+while sleep 2; do
+  if ext_connected; then
+    cur_ext=1
+    read -r EW EH <<<"$(ext_mode)"
+    js="(() => {
+      const dm = SteamClient?.System?.DisplayManager;
+      if (!dm?.SetGamescopeInternalResolution) return 'no DisplayManager';
+      if (!dm.__kettleOrig) dm.__kettleOrig = dm.SetGamescopeInternalResolution.bind(dm);
+      if (dm.__kettleVer !== 2) {
+        dm.SetGamescopeInternalResolution = (w, h) => dm.__kettleExternal ? dm.__kettleOrig(w, h) : dm.__kettleOrig($W, $H);
+        dm.__kettleVer = 2;
+      }
+      if (dm.__kettleExternal === true) return 'already-ext';
+      dm.__kettleExternal = true;
+      dm.__kettleOrig($EW, $EH);
+      return 'applied-ext-${EW}x${EH}';
+    })()"
+  else
+    cur_ext=0
+    js="(() => {
+      const dm = SteamClient?.System?.DisplayManager;
+      if (!dm?.SetGamescopeInternalResolution) return 'no DisplayManager';
+      if (!dm.__kettleOrig) dm.__kettleOrig = dm.SetGamescopeInternalResolution.bind(dm);
+      if (dm.__kettleVer !== 2) {
+        dm.SetGamescopeInternalResolution = (w, h) => dm.__kettleExternal ? dm.__kettleOrig(w, h) : dm.__kettleOrig($W, $H);
+        dm.__kettleVer = 2;
+      }
+      if (dm.__kettleExternal === false) return 'already-int';
+      dm.__kettleExternal = false;
+      dm.__kettleOrig($W, $H);
+      return 'applied-int-${W}x${H}';
+    })()"
+  fi
+  if [ "$cur_ext" != "$last_ext" ] || [ "$last" = "" ] || [[ "$last" == *"failed"* ]] || [[ "$last" == *"no DisplayManager"* ]]; then
+    r=$(python3 /usr/lib/kettle/steam-cdp SharedJSContext "$js" 2>&1) || r="cdp failed: $(tail -n1 <<<"$r")"
+    [ "$r" != "$last" ] && echo "steam-native-ui: $r" && last=$r
+    [[ "$r" == *"applied"* || "$r" == *"already"* ]] && last_ext=$cur_ext
+  fi
+done

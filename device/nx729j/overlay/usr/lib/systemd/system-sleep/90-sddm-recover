@@ -1,0 +1,9 @@
+#!/bin/sh
+# If suspend interrupted an SDDM session switch (pam_systemd fails with 'frozen'
+# while user.slice is frozen for sleep), SDDM can be left running with no seat0
+# session on tty1 after resume. Restart SDDM only in that wedged state.
+[ "$1" = "post" ] || exit 0
+systemctl is-active --quiet sddm.service || exit 0
+if ! loginctl list-sessions --no-legend 2>/dev/null | grep -q ' seat0 '; then
+  systemctl restart --no-block sddm.service
+fi

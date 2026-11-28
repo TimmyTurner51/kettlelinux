@@ -1,0 +1,6 @@
+# RedMagic 8S Pro (nx729j) ADSP/SSC accelerometer (lsm6dso via libssc).
+# 80-iio-sensor-proxy.rules only tags fastrpc-adsp with ssc-light and ssc-compass;
+# add ssc-accel and negate both X and Y so Android proper acceleration (+X right,
+# +Y top/earpiece, +Z out) matches iio-sensor-proxy's orientation_calc() (+X left-up,
+# -Y normal/portrait) across all four KWin rotations.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"

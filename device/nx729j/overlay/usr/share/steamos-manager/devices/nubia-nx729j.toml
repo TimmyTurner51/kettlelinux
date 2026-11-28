@@ -1,0 +1,21 @@
+# steamos-manager's description of the Nubia RedMagic 8S Pro, matching the SMBIOS
+# that Mu-Silicium reports (Platforms/ZTE/nx729jPkg/nx729j.dsc):
+#   PcdSmbiosSystemManufacturer = "ZTE"
+#   PcdSmbiosSystemModel        = "RedMagic 8 Pro"
+# There is no devicetree on this machine (BOOT=uefi, ACPI), so a dt.compatible
+# match is deliberately absent; DMI is the only thing that identifies it here.
+#
+# The power controls themselves (TDP, performance profiles, GPU clock, charge
+# limit, fan) are kettle-powerd's, relayed through remotes.d/kettle-power.toml.
+# They stay unset until packages/kettle-power/nx729j.toml exists: kettle-powerd
+# picks a description named after the image's device when there is no
+# devicetree, and this device's sysfs paths are not known until it has booted
+# and `sudo kettle-hwcheck` has run. Configuring them here would make
+# steamos-manager write the same cpufreq/devfreq files and fight it later.
+
+[[device]]
+dmi.sys_vendor = "ZTE"
+dmi.product_name = "RedMagic 8 Pro"
+device = "nx729j"
+variant = "RedMagic 8S Pro"
+friendly_name = "Nubia RedMagic 8S Pro"

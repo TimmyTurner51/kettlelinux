@@ -1,0 +1,9 @@
+# Goodix GT9916 has a 90-degree udev LIBINPUT_CALIBRATION_MATRIX for gamescope
+# (61-kettle-nx729j-touch.rules), but KWin rotates touch automatically with the
+# output transform. Reset KWin's libinput calibration matrix to identity system-wide
+# so both SDDM and Plasma Desktop map touch accurately in every orientation.
+[Libinput][Defaults]
+PointerAccelerationProfile=1
+
+[Libinput][0][0][Goodix Berlin Capacitive TouchScreen]
+CalibrationMatrix=1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
