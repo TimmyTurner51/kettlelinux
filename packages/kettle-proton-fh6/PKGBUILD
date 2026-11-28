@@ -1,0 +1,73 @@
+# Kettle Proton FH6 (Kettle Linux compatibility tool): Steam's own Proton 11 (ARM64) with the
+# fh6 FEX build (packages/../fh6-wine-fex, MIT) as libarm64ecfex.dll, plus the Adreno 740
+# tunables Forza needs.
+#
+# Nothing is shipped twice: kettle-proton-fh6 assembles the tool in the user's
+# compatibilitytools.d from whatever "Proton * (ARM64)" Steam has installed, with
+# the single FEX DLL.  The image carries only a 4 MiB DLL instead of a 2 GiB
+# Proton copy, and follows Steam's own updates instead of pinning a build.
+# pinning a build.
+#
+# The Forza environment lives in user_settings.py, which Proton merges into the session, rather
+# than in a patched proton script: a Proton update cannot break it, and it is gated on
+# SteamGameId so the tool is safe to set as the default for every app and still only changes
+# Forza Horizon 4/5.  Turnip's per-app options are two selectable profiles (kettle-proton-fh6 profile).
+#
+# The DLL is the build verified on the NX729J (sha256 1c64c740...), which is newer than the
+# project's published v1.1 asset; it is the only file here that cannot be rebuilt from source.
+pkgname=kettle-proton-fh6
+pkgver=1.0
+pkgrel=1
+pkgdesc='Forza Horizon 4/5 Proton (ARM64) with the fh6 FEX build, as a Steam compatibility tool'
+arch=(aarch64)
+url='https://github.com/TimmyTurner51/fh6-wine-fex'
+license=(MIT)
+depends=(bash python)
+# Steam's Proton 11 (ARM64) is the base and is not redistributed: Steam installs it, and
+# kettle-proton-fh6 clones it.  Only the FEX DLL and our own files are in this package.
+options=(!strip)
+source=(libarm64ecfex.dll
+        kettle-proton-fh6
+        kettle-proton-fh6.service
+        compatibilitytool.vdf
+        toolmanifest.vdf
+        user_settings.py
+        drirc-safe.conf
+        drirc-fast.conf)
+sha256sums=('1c64c74010d829ad4fe23e6e5c0bda2e080da6be92b81c58202f7bdba7718fe2'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
+
+package() {
+  local lib="$pkgdir/usr/lib/$pkgname"
+
+  # the fh6 FEX build: libarm64ecfex.dll, which the assembler drops into the cloned Proton
+  install -Dm755 libarm64ecfex.dll -t "$lib"
+  install -Dm644 user_settings.py -t "$lib"
+
+  # the tool skeleton the assembler copies over the cloned Proton
+  install -Dm644 compatibilitytool.vdf toolmanifest.vdf -t "$lib"
+
+  # The two Turnip profiles for Forza, switched with `kettle-proton-fh6 profile`.
+  # They go to /etc/drirc, not a datadir: Mesa reads $datadir/drirc.d (which for kettle-turnip
+  # is /usr/lib/kettle-turnip/share/drirc.d, not /usr/share) and /etc/drirc, which every driver
+  # reads -- see util/xmlconfig.c, drirc_load_options().  ~/.drirc is parsed last and still wins.
+  install -Dm644 drirc-safe.conf drirc-fast.conf -t "$lib"
+
+  install -Dm755 kettle-proton-fh6 -t "$pkgdir/usr/bin"
+
+  # what the assembler stamped the tool with, so a package rebuild refreshes it
+  printf '%s\n' "$pkgver-$pkgrel" >"$lib/pkgver"
+
+  # assemble before Steam starts, every boot; the script is a no-op when the tool is current
+  install -Dm644 kettle-proton-fh6.service -t "$pkgdir/usr/lib/systemd/user"
+  install -d "$pkgdir/usr/lib/systemd/user/steam.service.wants"
+  ln -s "../$pkgname.service" "$pkgdir/usr/lib/systemd/user/steam.service.wants/$pkgname.service"
+
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

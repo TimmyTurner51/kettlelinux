@@ -1,0 +1,18 @@
+Firmware from Nubia's stock software for the RedMagic 8S Pro (NX729J), build NX729SV1BV2.0.0B12
+(its vendor partition, /vendor/firmware)
+
+Files in this package taken from it (under /usr/lib/firmware):
+  qcom/sm8550/a740_zap.mbn (the GPU zap shader, signed for this device)
+  qcom/a740_sqe.fw (the GPU's SQE microcode)
+  qcom/vpu/vpu30_p4.mbn (the Iris video firmware, stock name vpu30_4v.mbn, signed for this device)
+
+These are proprietary firmware images from the device's vendor (Nubia) and its chip vendor
+(Qualcomm), not Kettle Linux's own work. They are not redistributed by Kettle Linux: the build
+takes them from a copy of the stock software the builder already has (extract-stock.sh), and the
+files carry no licence text of their own.
+
+Status: redistribution permission from the rights holders has NOT been recorded for Kettle Linux.
+This file grants no rights of any kind.
+
+The other firmware in this package comes from upstream linux-firmware with its own licence files
+in this directory: LICENSE.qcom, NOTICE.qca, NOTICE.qcom and ath12k-WCN7850-Notice.txt.

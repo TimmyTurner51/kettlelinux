@@ -1,0 +1,215 @@
+#!/bin/bash
+# Kettle Proton FH6: build and maintain a selectable Steam compatibility tool out of Steam's own
+# Proton 11 (ARM64) plus the fh6 FEX build.
+#
+#   kettle-proton-fh6 ensure     assemble if missing or stale (what the user unit runs)
+#   kettle-proton-fh6 status     one line about the assembled tool
+#   kettle-proton-fh6 default    make it Steam's default for every app (once)
+#   kettle-proton-fh6 profile fast|safe   pick Turnip's tunables for Forza (writes /etc/drirc)
+#   kettle-proton-fh6 remove     delete the assembled tool (Steam's Proton is untouched)
+#
+# The tool is a clone of Steam's Proton (cp --reflink=auto: extent sharing on btrfs,
+# a full copy elsewhere), and Steam updating its Proton is followed on the next
+# boot instead of being pinned here.
+# fights a stored choice.
+set -euo pipefail
+
+NAME=kettle-proton-fh6
+LIB=/usr/lib/$NAME
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/$NAME"
+MARKER=.kettle-fh6
+
+log() { printf '%s: %s\n' "$NAME" "$*" >&2; }
+
+compat_dir() {
+  if [ -d "$HOME/.steam/root/compatibilitytools.d" ]; then
+    echo "$HOME/.steam/root/compatibilitytools.d"
+  else
+    echo "$HOME/.local/share/Steam/compatibilitytools.d"
+  fi
+}
+
+steam_config() {
+  local d
+  for d in "$HOME/.steam/root" "$HOME/.local/share/Steam"; do
+    [ -f "$d/config/config.vdf" ] && { echo "$d/config/config.vdf"; return 0; }
+  done
+  return 1
+}
+
+# The newest of Steam's ARM64 Proton builds: a "Proton * (ARM64)" folder in steamapps/common.
+base_tool() {
+  local c best="" t
+  for c in "$HOME/.local/share/Steam/steamapps/common" \
+           "$HOME/.steam/steam/steamapps/common"; do
+    [ -d "$c" ] || continue
+    while IFS= read -r t; do
+      [ -f "$t/version" ] || continue
+      if [ -z "$best" ] || [ "$t/version" -nt "$best/version" ]; then best=$t; fi
+    done < <(find "$c" -maxdepth 1 -mindepth 1 -type d -name 'Proton*ARM64*' 2>/dev/null)
+  done
+  [ -n "$best" ] && printf '%s\n' "$best"
+}
+
+stamp() { cat "$STATE/assembled" 2>/dev/null || true; }
+
+assemble() {
+  local base=$1 target=$2 tmp free_mib
+  tmp="$target.new.$$"
+
+  # 2 GiB needs room for a non-CoW copy too, so refuse rather than fill the rootfs.
+  free_mib=$(df -Pm "$(dirname "$target")" | awk 'NR==2 {print $4}')
+  if [ "${free_mib:-0}" -lt 3000 ]; then
+    log "not enough free space (${free_mib:-?} MiB) to assemble $base"
+    return 1
+  fi
+
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  # --reflink=auto: extent sharing where the fs supports it (btrfs), a full copy where
+  # it does not (ext4, which is what /home is on the NX729J).
+  if ! cp -a --reflink=auto "$base/." "$tmp/"; then
+    rm -rf "$tmp"
+    log "copy of $base failed"
+    return 1
+  fi
+
+  install -m755 "$LIB/libarm64ecfex.dll" \
+    "$tmp/files/lib/wine/aarch64-windows/libarm64ecfex.dll"
+  install -m644 "$LIB/user_settings.py" "$tmp/user_settings.py"
+  install -m644 "$LIB/compatibilitytool.vdf" "$LIB/toolmanifest.vdf" "$tmp/"
+  printf '%s\n' "$(cat "$base/version")" >"$tmp/$MARKER"
+
+  rm -rf "$target"
+  mv "$tmp" "$target"
+  log "assembled $target from $(basename "$base")"
+}
+
+# Steam stores the default compatibility tool as app id "0" in config.vdf's
+# CompatToolMapping.  Only ever inserted when there is no "0" entry, so a choice made in
+# Steam's UI is never overwritten; done once, recorded in $STATE/mapping-set.
+set_default() {
+  local cfg
+  cfg=$(steam_config) || { log "no Steam config.vdf yet"; return 1; }
+  if pgrep -x steam >/dev/null 2>&1; then
+    log "Steam is running; leaving config.vdf alone (retried before the next start)"
+    return 1
+  fi
+  [ -f "$STATE/mapping-set" ] && return 0
+
+  python3 - "$cfg" "$NAME" <<'PY'
+import re
+import shutil
+import sys
+
+path, name = sys.argv[1], sys.argv[2]
+text = open(path, "r", encoding="utf-8", errors="surrogateescape").read()
+
+# Locate the CompatToolMapping block and its opening brace.
+m = re.search(r'("CompatToolMapping"\s*\n\s*\{)', text)
+if not m:
+    sys.exit("no CompatToolMapping block")
+
+start = m.end()
+depth, i = 1, start
+while i < len(text) and depth:
+    if text[i] == '{':
+        depth += 1
+    elif text[i] == '}':
+        depth -= 1
+    i += 1
+if depth:
+    sys.exit("unbalanced CompatToolMapping")
+
+body = text[start:i - 1]
+rest = text[i - 1:]
+# A "0" key at the top level of that block is the user's (or an earlier) choice: keep it.
+if re.search(r'^\s*"0"\s*$', body, re.M):
+    print("default compat tool already set; leaving it")
+    sys.exit(0)
+
+entry = ('\t\t\t\t\t"0"\n'
+         '\t\t\t\t\t{\n'
+         '\t\t\t\t\t\t"name"\t\t"%s"\n'
+         '\t\t\t\t\t\t"config"\t\t""\n'
+         '\t\t\t\t\t\t"priority"\t\t"250"\n'
+         '\t\t\t\t\t}\n' % name)
+# Keep the closing brace exactly where it was: `rest` starts with it, and `body` ends with
+# the indentation that precedes it, so nothing but the entry may be added.
+new = text[:start] + "\n" + entry + body.lstrip("\n") + rest
+
+# Sanity: braces balanced and the entry present before replacing anything.
+if new.count('{') != new.count('}'):
+    sys.exit("refusing to write unbalanced vdf")
+if '"%s"' % name not in new:
+    sys.exit("refusing to write: entry missing")
+
+shutil.copy2(path, path + ".before-kettle-fh6")
+with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.write(new)
+print("set %s as the default compatibility tool" % name)
+PY
+  mkdir -p "$STATE" && : >"$STATE/mapping-set"
+}
+
+cmd=${1:-ensure}
+case $cmd in
+  ensure)
+    mkdir -p "$STATE"
+    compat=$(compat_dir)
+    target="$compat/$NAME"
+
+    base=$(base_tool) || true
+    if [ -z "${base:-}" ]; then
+      log "Steam's Proton (ARM64) is not installed yet; nothing to assemble"
+      exit 0
+    fi
+
+    if [ -f "$target/$MARKER" ] &&
+       [ "$(cat "$target/$MARKER")" = "$(cat "$base/version")" ] &&
+       [ "$(cat "$target/$MARKER")|$(cat "$LIB/pkgver" 2>/dev/null)" = "$(stamp)" ]; then
+      :
+    else
+      mkdir -p "$compat"
+      assemble "$base" "$target" || exit 0
+      printf '%s|%s\n' "$(cat "$base/version")" "$(cat "$LIB/pkgver" 2>/dev/null)" >"$STATE/assembled"
+    fi
+
+    set_default || true
+    ;;
+  status)
+    compat=$(compat_dir); target="$compat/$NAME"
+    if [ -d "$target" ]; then
+      printf '%s: assembled from %s\n' "$NAME" "$(cat "$target/$MARKER" 2>/dev/null)"
+      printf '  at %s\n' "$target"
+      printf '  default for all apps: %s\n' \
+        "$( [ -f "$STATE/mapping-set" ] && echo yes || echo no )"
+    else
+      printf '%s: not assembled (%s missing)\n' "$NAME" "$target"
+    fi
+    ;;
+  default)
+    set_default
+    ;;
+  profile)
+    [ $# -eq 2 ] || { echo "usage: $0 profile fast|safe" >&2; exit 2; }
+    src="$LIB/drirc-$2.conf"
+    [ -f "$src" ] || { echo "$NAME: no profile '$2' (have: $(
+      cd "$LIB" && ls drirc-*.conf 2>/dev/null | sed 's/^drirc-//; s/[.]conf$//' | paste -sd' '))" >&2; exit 2; }
+    # /etc/drirc is read by every Vulkan driver (Mesa: drirc_load_options); ~/.drirc still wins.
+    install -Dm644 "$src" /etc/drirc.new
+    mv -f /etc/drirc.new /etc/drirc
+    log "Turnip profile '$2' installed as /etc/drirc"
+    ;;
+  remove)
+    compat=$(compat_dir)
+    rm -rf "$compat/$NAME"
+    rm -f "$STATE/assembled"
+    log "removed $compat/$NAME (Steam's own Proton is untouched)"
+    log "clear the mapping in Steam's UI if it is still the default"
+    ;;
+  *)
+    echo "usage: $0 [ensure|status|default|profile fast|safe|remove]" >&2
+    exit 2
+    ;;
+esac

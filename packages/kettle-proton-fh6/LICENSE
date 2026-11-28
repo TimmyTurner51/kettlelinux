@@ -1,0 +1,8 @@
+MIT License (FEX-Emu)
+
+libarm64ecfex.dll is built from https://github.com/TimmyTurner51/fh6-wine-fex, a fork of
+FEX-Emu (https://github.com/FEX-Emu/FEX), which is distributed under the MIT licence.
+
+The remaining files in this package are part of Kettle Linux.  Steam's Proton is not
+redistributed here: kettle-proton-fh6 clones the copy Steam installs, and Proton's own
+licence (in the Proton tool directory as LICENSE and LICENSE.OFL) continues to apply to it.

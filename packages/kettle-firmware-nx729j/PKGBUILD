@@ -1,0 +1,85 @@
+# Firmware for the Nubia RedMagic 8S Pro (NX729J), only the files its drivers and device tree ask
+# for:
+#  - upstream linux-firmware (tag 20260916): WCN7850 Wi-Fi (ath12k amss.bin, m3.bin), Bluetooth
+#    (HMT rampatch and NVM) and the A740 GMU. board-2.bin comes from a later commit (a1ebb5ad):
+#    it has the board data this phone's WCN7850 reports (board_id 0xff) and is the copy tested on
+#    hardware.
+#  - Nubia's stock firmware (NX729SV1BV2.0.0B12): the A740 zap shader and the Iris video
+#    firmware (vpu30_4v.mbn, installed under the name qcom-iris asks for), both signed for this
+#    phone, so no other device's copy loads, and the SQE microcode shipped beside the zap. Also
+#    the ADSP images (adsp.mdt and adsp_dtb.mdt with their segments), which run the charger and
+#    battery firmware behind pmic-glink, under the device path the device tree names. They are
+#    not downloadable: extract-stock.sh copies them out of the stock EDL package's super.img and
+#    modem.img into this directory (nubia-*, ignored by git) before the build.
+# Nubia's own Bluetooth NVM (hmtnv20.bin) is not used: the controller rejects it with the
+# upstream rampatch ("Failed to send TLV segment").
+pkgname=kettle-firmware-nx729j
+_lfw_tag=20260916
+_board_rev=a1ebb5ad7eae3caca60b8b3db5792cf43339ba58
+_rocknix_fw=e1eb71af80427aa1fec1659d2967f7ba8bef83b5
+_stock=NX729SV1BV2.0.0B12
+pkgver=$_lfw_tag.${_board_rev:0:8}
+pkgrel=4
+pkgdesc='Firmware for the Nubia RedMagic 8S Pro (GPU, video, ADSP, audio topology, Wi-Fi, Bluetooth)'
+arch=(any)
+url='https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git'
+license=(LicenseRef-linux-firmware LicenseRef-proprietary)
+# the same paths (qcom/a740_sqe.fw, qcom/sm8550/a740_zap.mbn) with other vendors' files
+conflicts=(linux-firmware-qcom)
+# firmware images, not ELF binaries: nothing to strip
+options=(!strip)
+_lfw="$url/plain"
+_rfw="https://raw.githubusercontent.com/ROCKNIX/extra-firmware/$_rocknix_fw/SM8550/qcom/sm8550"
+source=("wcn7850-amss-$_lfw_tag.bin::$_lfw/ath12k/WCN7850/hw2.0/amss.bin?h=$_lfw_tag"
+        "wcn7850-m3-$_lfw_tag.bin::$_lfw/ath12k/WCN7850/hw2.0/m3.bin?h=$_lfw_tag"
+        "wcn7850-Notice-$_lfw_tag.txt::$_lfw/ath12k/WCN7850/hw2.0/Notice.txt?h=$_lfw_tag"
+        "wcn7850-board-2-${_board_rev:0:8}.bin::$_lfw/ath12k/WCN7850/hw2.0/board-2.bin?id=$_board_rev"
+        "hmtbtfw20-$_lfw_tag.tlv::$_lfw/qca/hmtbtfw20.tlv?h=$_lfw_tag"
+        "hmtnv20-$_lfw_tag.bin::$_lfw/qca/hmtnv20.bin?h=$_lfw_tag"
+        "gmu_gen70200-$_lfw_tag.bin::$_lfw/qcom/gmu_gen70200.bin?h=$_lfw_tag"
+        "LICENSE.qcom-$_lfw_tag::$_lfw/LICENSES/LICENSE.qcom?h=$_lfw_tag"
+        "NOTICE.qca-$_lfw_tag::$_lfw/LICENSES/NOTICE.qca?h=$_lfw_tag"
+        "NOTICE.qcom-$_lfw_tag::$_lfw/LICENSES/NOTICE.qcom?h=$_lfw_tag"
+        nubia-a740_zap.mbn
+        nubia-a740_sqe.fw
+        nubia-vpu30_4v.mbn
+        nubia-adsp.tar
+        "Nubia-NX729J-tplg.bin::$_rfw/AYN-Odin2-tplg.bin"
+        LICENSE.nubia)
+sha256sums=('43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68'
+            '0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055'
+            '515bf4c9d620a87458e4447fe01a0e9bc384d1c3e0037cc4c3d2037b1ff25525'
+            '6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd'
+            'f1c00f4640a5c4e5dc36a2574d3d1d0afcfd1ab58a84f217dce4b1bb73cba981'
+            'c26b340bbc8b617304610c774627ac4879194705eea7a7c7b13e3593903befd9'
+            '1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98'
+            'be904cd28cb292b80cdb6cf412ab0d9159d431671e987ad433c1f62e0988a9bc'
+            '600276e0992c8e5a85300d605fb2db6132ffcf2a21ddcfd0e8566a19e0f491c3'
+            'fa43e1b9a13b341a07adca9dbe73d0f9072d7966fdfe811c01f0dd2872d7309a'
+            'b6b0baa2992c4fc280ae7bff0b0f436289f4a93bd348b0161eac1243324e2873'
+            '2b49a17244c0527a2d9728af2e255d4b26d18111bb595f010f167823ce5c5c1f'
+            '8a504b69864e3d9b95fa4a0c4dbffa309fbb181ed961259876de66a93ca8d7ea'
+            'ec1501258d895eca9f7961b6921ad64e941263b26a4ba94c53300f04f4da3866'
+            '0e530c1fea0767c21b39bb1149fab01c17a7c736e78d84a63803f8f467784241'
+            'SKIP')
+
+package() {
+  local fw="$pkgdir/usr/lib/firmware" lic="$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "wcn7850-amss-$_lfw_tag.bin" "$fw/ath12k/WCN7850/hw2.0/amss.bin"
+  install -Dm644 "wcn7850-m3-$_lfw_tag.bin" "$fw/ath12k/WCN7850/hw2.0/m3.bin"
+  install -Dm644 "wcn7850-board-2-${_board_rev:0:8}.bin" "$fw/ath12k/WCN7850/hw2.0/board-2.bin"
+  install -Dm644 "hmtbtfw20-$_lfw_tag.tlv" "$fw/qca/hmtbtfw20.tlv"
+  install -Dm644 "hmtnv20-$_lfw_tag.bin" "$fw/qca/hmtnv20.bin"
+  install -Dm644 "gmu_gen70200-$_lfw_tag.bin" "$fw/qcom/gmu_gen70200.bin"
+  install -Dm644 nubia-a740_sqe.fw "$fw/qcom/a740_sqe.fw"
+  install -Dm644 nubia-a740_zap.mbn "$fw/qcom/sm8550/a740_zap.mbn"
+  install -Dm644 nubia-vpu30_4v.mbn "$fw/qcom/vpu/vpu30_p4.mbn"
+  install -Dm644 adsp/* -t "$fw/qcom/sm8550/nubia/nx729j"
+  install -Dm644 Nubia-NX729J-tplg.bin "$fw/qcom/sm8550/Nubia-NX729J-tplg.bin"
+
+  install -Dm644 "wcn7850-Notice-$_lfw_tag.txt" "$lic/ath12k-WCN7850-Notice.txt"
+  install -Dm644 "LICENSE.qcom-$_lfw_tag" "$lic/LICENSE.qcom"
+  install -Dm644 "NOTICE.qca-$_lfw_tag" "$lic/NOTICE.qca"
+  install -Dm644 "NOTICE.qcom-$_lfw_tag" "$lic/NOTICE.qcom"
+  install -Dm644 LICENSE.nubia -t "$lic"
+}

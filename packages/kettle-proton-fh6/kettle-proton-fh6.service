@@ -1,0 +1,14 @@
+[Unit]
+Description=Assemble the Kettle FH6 Proton compatibility tool
+Documentation=man:kettle-proton-fh6(1)
+# Steam's config.vdf is only safe to touch while Steam is not running, and the tool has to
+# exist before Steam reads compatibilitytools.d.
+Before=steam.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/kettle-proton-fh6 ensure
+RemainAfterExit=yes
+
+[Install]
+WantedBy=steam.service

@@ -134,6 +134,8 @@ def load_config():
     if "power" not in cfg:
         cfg["power"] = {"battery": None, "charger": None, "charge_limit": False,
                         "charge_limit_min": 0, "tdp_min": 0, "tdp_max": 0}
+    # Steam reads it whether or not there's a charge limit (charge_limit = false)
+    cfg["power"].setdefault("charge_limit_min", 0)
     return cfg
 
 

@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "kettle-proton-fh6"
+    {
+      "install_path" "."
+      "display_name" "Kettle FH6 (Proton ARM64 + fh6 FEX)"
+      "from_oslist" "windows"
+      "to_oslist" "linux"
+    }
+  }
+}
