@@ -145,6 +145,8 @@ opens the same tour in Welcome. These are from an Odin 2 Portal.
 - **Download:** [kettlelinux.org](https://kettlelinux.org)
 - **Community:** [Discord](https://discord.gg/uKGartjFha) for help, test builds and release news
 - **Installing:** [docs/INSTALL.md](docs/INSTALL.md)
+- **RedMagic 8S Pro:** [docs/INSTALL-NX729J.md](docs/INSTALL-NX729J.md), which installs
+  into the phone's own flash rather than a card
 - **Testing your own builds:** [docs/TESTING.md](docs/TESTING.md)
 - **Building from source:** [Building](https://github.com/kettlelinux/kettlelinux/wiki/Building)
   (x86_64 Linux host, no root needed)
