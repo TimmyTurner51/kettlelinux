@@ -1251,9 +1251,28 @@ def main():
                 log("showing (no gamepad connected, %s layout, %s)"
                     % (mode, "gamescope overlay" if window.gamescope else "input region"))
                 return
-            if window.screen() is not screen:
-                window.setGeometry(screen.geometry())
+            # The screen is usually the same object, but its size is not constant: gamescope
+            # gives Xwayland the focused app's mode, so it changes between the Steam UI (the
+            # panel's own mode) and a game (whatever the game asked for). A window left at the
+            # old size is a pad with controls off the panel, or a strip along an edge with none.
+            geo = screen.geometry()
+            target = (geo.width(), geo.height())
+            mismatched = (window.screen() is not screen
+                          or abs(window.width() - target[0]) > 1
+                          or abs(window.height() - target[1]) > 1)
+            # Once per size, not once per tick: if the compositor refuses the size it was asked
+            # for, re-showing every two seconds would be a strobing pad, which is worse than one
+            # that is the wrong size. A different size (a game's own resolution) is tried again.
+            if mismatched and state.get("resize_try") != target:
+                state["resize_try"] = target
+                if window.screen() is screen:
+                    log("screen resized: %dx%d -> %dx%d"
+                        % (window.width(), window.height(), target[0], target[1]))
+                window.setGeometry(geo)
                 window.showFullScreen()
+                window.apply_input_region()
+            elif not mismatched:
+                state["resize_try"] = None
             # dock/undock while it is up: the layout and the input region both have to follow
             if state.get("mode") != mode:
                 window.set_mode(mode)
