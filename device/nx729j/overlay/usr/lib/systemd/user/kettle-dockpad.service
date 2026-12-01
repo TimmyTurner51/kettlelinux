@@ -1,0 +1,17 @@
+[Unit]
+Description=Kettle DockPad (the phone's own screen as a trackpad and keyboard)
+# Desktop Mode only: in Game Mode the panel is gamescope's display, not a spare input surface.
+# PartOf (not just After) so it stops with the workspace instead of being left drawing on it.
+PartOf=plasma-workspace.target
+After=plasma-workspace.target
+
+[Service]
+# dockpad itself decides when to act: it opens its uinput devices and shows itself only while an
+# external display (DP-*/HDMI-*) is connected, and tears them down again when undocked. Running it
+# undocked would force KWin to draw a mouse cursor on the panel and break pure touch use.
+ExecStart=/usr/lib/kettle/dockpad
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target

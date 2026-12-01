@@ -317,6 +317,11 @@ systemctl enable plugin_loader >/dev/null 2>&1
 systemctl --global enable steamos-manager.service kettle-steam-bootstrap.service \
   kettle-desktop-controller.service kettle-qam-button.service \
   kettle-retroarch-cores.service >/dev/null 2>&1
+# the phone panel as a trackpad/keyboard while docked (nx729j); it no-ops when undocked, so it is
+# enabled unconditionally -- devices without the script simply have no such unit
+if [ -e /usr/lib/kettle/dockpad ]; then
+    systemctl --global enable kettle-dockpad.service >/dev/null 2>&1
+fi
 systemctl mask systemd-firstboot.service >/dev/null 2>&1
 # Arch's maintenance timers have nothing to do on an image OS (no pacman keyring to refresh,
 # no man index to rebuild under a read-only /usr), and can fire in the middle of a game
