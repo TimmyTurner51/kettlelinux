@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Kettle On-Screen Pad: the phone's own screen as a gamepad.
+
+The RedMagic has shoulder *keys*, not a pad -- device.conf leaves PAD_NAME unset -- so Game Mode's
+InputPlumber never starts and Steam sees no controller at all. This puts a touch gamepad on the
+panel instead, backed by uinput: Steam, games and the desktop all see an ordinary controller and
+none of them needs to know it is on-screen.
+
+It is dockpad's sibling (same shape: a Qt window on the internal panel, evdev uinput behind it),
+with a different sink -- a pad rather than a mouse and keyboard.
+
+The device announces itself as an Xbox 360 pad on purpose. SDL and Steam recognise a gamepad by
+its udev/evdev identity, so a device named after this project is a generic joystick at best and
+invisible at worst; the 360 ids are the ones every mapping database already has.
+
+It appears only while no real gamepad is connected AND the device is docked (an external display
+is attached). Undocked the panel is the screen the desktop is on, so a pad covering it would hide
+everything; docked it is a spare touch surface, which is what this turns it into.
+
+Scope: Desktop Mode (KWin). Game Mode is not covered yet -- gamescope only shows windows that
+carry a Steam app id, and it gives input to the focused window, so sitting over Steam's own UI
+needs more than this window can do by itself.
+"""
+import os
+import sys
+import time
+
+import evdev
+from evdev import UInput, ecodes as e
+from PySide6.QtCore import QEvent, QTimer, Qt, QPointF
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
+from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
+
+# The pad's own name, so it is never mistaken for the physical pad whose absence is the whole
+# reason it is showing. Matched as a prefix.
+PAD_NAME = "Kettle On-Screen Pad"
+
+# Reported identity: an Xbox 360 wired pad. See the module docstring for why.
+PAD_EMULATE_NAME = "Microsoft X-Box 360 pad"
+PAD_VENDOR = 0x045e
+PAD_PRODUCT = 0x028e
+PAD_VERSION = 0x0114
+PAD_BUSTYPE = e.BUS_USB
+
+BUTTONS = [
+    e.BTN_SOUTH, e.BTN_EAST, e.BTN_NORTH, e.BTN_WEST,
+    e.BTN_TL, e.BTN_TR, e.BTN_SELECT, e.BTN_START, e.BTN_MODE,
+]
+STICKS = [e.ABS_X, e.ABS_Y, e.ABS_RX, e.ABS_RY]
+TRIGGERS = [e.ABS_Z, e.ABS_RZ]
+HATS = [e.ABS_HAT0X, e.ABS_HAT0Y]
+
+STICK_MAX = 32767
+DEADZONE = 0.12
+# A trigger rests at -32768 in the 360 evdev driver, and is fully pulled at 32767.
+TRIGGER_MIN = -32768
+TRIGGER_OFF = -32768
+TRIGGER_ON = 32767
+
+# An axis is declared with its range inline: (code, (value, min, max, fuzz, flat, resolution)).
+# The ranges matter -- uinput defaults an axis it was not told about to 0..0, which pins the axis
+# and makes sticks and the hat look like they never move.
+ABS_SPECS = (
+    [(c, (0, -STICK_MAX, STICK_MAX, 16, 128, 0)) for c in STICKS]
+    + [(c, (0, -1, 1, 0, 0, 0)) for c in HATS]
+    + [(c, (TRIGGER_OFF, TRIGGER_MIN, STICK_MAX, 0, 0, 0)) for c in TRIGGERS]
+)
+
+
+def log(msg):
+    print(f"onscreen-pad: {msg}", flush=True)
+
+
+class VirtualPad:
+    """The uinput device. Created only while the pad is showing, like dockpad's."""
+
+    def __init__(self):
+        self.ui = None
+        self._held = set()
+        self._hat = (0, 0)
+
+    def open(self):
+        if self.ui is not None:
+            return True
+        try:
+            self.ui = UInput(
+                {e.EV_KEY: BUTTONS, e.EV_ABS: ABS_SPECS},
+                name=PAD_EMULATE_NAME,
+                vendor=PAD_VENDOR,
+                product=PAD_PRODUCT,
+                version=PAD_VERSION,
+                bustype=PAD_BUSTYPE,
+                phys=f"{PAD_NAME} (uinput)",
+            )
+        except Exception as ex:
+            # Per-device failures are worth naming: /dev/uinput permissions show up as EACCES,
+            # a full input table as ENOMEM, and both would otherwise look like "nothing happens".
+            log(f"cannot create the pad: {type(ex).__name__}: {ex}")
+            self.ui = None
+            return False
+        log(f"pad up: {self.ui.device.path}")
+        return True
+
+    def close(self):
+        if self.ui is None:
+            return
+        for code in list(self._held):
+            self.ui.write(e.EV_KEY, code, 0)
+        self.ui.write(e.EV_ABS, e.ABS_HAT0X, 0)
+        self.ui.write(e.EV_ABS, e.ABS_HAT0Y, 0)
+        self.ui.syn()
+        try:
+            self.ui.close()
+        except Exception:
+            pass
+        self.ui = None
+        self._held.clear()
+        self._hat = (0, 0)
+
+    def key(self, code: int, down: bool):
+        if self.ui is None:
+            return
+        if down:
+            if code in self._held:
+                return
+            self._held.add(code)
+        else:
+            if code not in self._held:
+                return
+            self._held.discard(code)
+        self.ui.write(e.EV_KEY, code, 1 if down else 0)
+        self.ui.syn()
+
+    def hat(self, x: int, y: int):
+        if self.ui is None or (x, y) == self._hat:
+            return
+        self._hat = (x, y)
+        self.ui.write(e.EV_ABS, e.ABS_HAT0X, x)
+        self.ui.write(e.EV_ABS, e.ABS_HAT0Y, y)
+        self.ui.syn()
+
+    def trigger(self, code: int, on: bool):
+        if self.ui is None:
+            return
+        self.ui.write(e.EV_ABS, code, TRIGGER_ON if on else TRIGGER_OFF)
+        self.ui.syn()
+
+    def stick(self, ax: int, ay: int, x: float, y: float):
+        """x, y are -1..1 already deadzoned by the caller."""
+        if self.ui is None:
+            return
+        self.ui.write(e.EV_ABS, ax, int(max(-1.0, min(1.0, x)) * STICK_MAX))
+        self.ui.write(e.EV_ABS, ay, int(max(-1.0, min(1.0, y)) * STICK_MAX))
+        self.ui.syn()
+
+
+def real_gamepads():
+    """Gamepads that are not ours. A pad that appeared after this one must still hide it."""
+    found = []
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        try:
+            caps = dev.capabilities(verbose=False, absinfo=False)
+            keys = caps.get(e.EV_KEY, [])
+            is_pad = e.BTN_SOUTH in keys or e.BTN_A in keys
+            # The pad announces itself as an Xbox 360 pad (see the module docstring), so its NAME
+            # is no use for telling it apart -- it would count as the very pad it is standing in
+            # for and hide itself. phys is ours to set, so that is what gets checked.
+            ours = dev.name.startswith(PAD_NAME) or dev.phys.startswith(PAD_NAME)
+            if is_pad and not ours:
+                found.append(dev)
+            else:
+                dev.close()
+        except OSError:
+            dev.close()
+    return found
+
+
+class Control:
+    """One hit-testable area. Circular for the sticks and the D-pad's arms, rectangular for keys."""
+
+    def __init__(self, name, label, kind, cx, cy, w, h, circle=False):
+        self.name = name
+        self.label = label
+        self.kind = kind  # "button" | "trigger" | "dpad" | "stick" | "toggle"
+        self.cx, self.cy = cx, cy
+        self.w, self.h = w, h
+        self.circle = circle
+        self.held = False
+        self.touch_id = None
+        self.origin = QPointF(cx, cy)
+
+    def contains(self, p: QPointF) -> bool:
+        if self.circle:
+            dx, dy = p.x() - self.cx, p.y() - self.cy
+            return dx * dx + dy * dy <= (self.w / 2) ** 2
+        return abs(p.x() - self.cx) <= self.w / 2 and abs(p.y() - self.cy) <= self.h / 2
+
+
+class PadSurface(QWidget):
+    """Paints the pad and does the hit testing.
+
+    One widget with one touch handler, rather than a widget per button: touch points have to be
+    routed by hand anyway (a finger dragging off "A" and onto "B" must not press both), and Qt's
+    widget-level touch delivery is easier to get wrong than this.
+    """
+
+    def __init__(self, pad: VirtualPad):
+        super().__init__()
+        self.pad = pad
+        self.controls = []
+        self.active = {}  # touch id -> Control
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setStyleSheet("background: transparent;")
+        self.build()
+
+    def build(self):
+        """Lay the pad out from the widget's own size, so it fits any panel."""
+        w, h = max(self.width(), 1), max(self.height(), 1)
+        self._built_for = (w, h)
+        m = min(w, h)
+        pad_r = m * 0.30          # D-pad and face-button circles
+        btn_r = m * 0.105         # one face button
+        stick_r = m * 0.26
+        key_w, key_h = m * 0.16, m * 0.10
+
+        c = []
+        # D-pad and left stick on the left, face buttons and right stick on the right, which is
+        # what a hand expects; the two shoulder pairs live along the top edge.
+        c.append(Control("dpad", "", "dpad", w * 0.13, h * 0.42, pad_r, pad_r, circle=True))
+        c.append(Control("lstick", "", "stick", w * 0.13, h * 0.80, stick_r, stick_r, circle=True))
+        c.append(Control("face", "", "face", w * 0.87, h * 0.42, pad_r, pad_r, circle=True))
+        c.append(Control("rstick", "", "stick", w * 0.87, h * 0.80, stick_r, stick_r, circle=True))
+
+        c.append(Control("L1", "L1", "button", w * 0.10, h * 0.10, key_w, key_h))
+        c.append(Control("R1", "R1", "button", w * 0.90, h * 0.10, key_w, key_h))
+        c.append(Control("L2", "L2", "trigger", w * 0.24, h * 0.10, key_w, key_h))
+        c.append(Control("R2", "R2", "trigger", w * 0.76, h * 0.10, key_w, key_h))
+
+        c.append(Control("select", "SELECT", "button", w * 0.38, h * 0.86, key_w * 1.4, key_h * 0.9))
+        c.append(Control("start", "START", "button", w * 0.62, h * 0.86, key_w * 1.4, key_h * 0.9))
+        c.append(Control("guide", "\u25cf", "button", w * 0.50, h * 0.10, key_w * 0.8, key_h))
+
+        self.controls = c
+
+    def _ensure_layout(self):
+        # Rebuilding rather than scaling a fixed layout: the panel's orientation can change under
+        # us (rotated desktop), and stale centres would hit-test against nothing. Checked here as
+        # well as in resizeEvent because a hidden or not-yet-shown widget can be resized without
+        # the event arriving, which would leave every centre off the real screen.
+        if getattr(self, "_built_for", None) != (self.width(), self.height()):
+            self.build()
+
+    def resizeEvent(self, ev):
+        self.build()
+        super().resizeEvent(ev)
+
+    def _control_at(self, p: QPointF):
+        self._ensure_layout()
+        # Later controls are drawn on top, so search backwards.
+        for ctl in reversed(self.controls):
+            if ctl.contains(p):
+                return ctl
+        return None
+
+    # ---- painting -------------------------------------------------------------------------
+    def paintEvent(self, ev):
+        self._ensure_layout()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        m = min(self.width(), self.height())
+
+        for ctl in self.controls:
+            lit = ctl.held
+            if ctl.kind in ("dpad", "face"):
+                p.setBrush(QColor(24, 28, 36, 190))
+                p.setPen(QPen(QColor("#3a4356"), 2))
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2, ctl.h / 2)
+                self._paint_pad(p, ctl, m, lit)
+            elif ctl.kind == "stick":
+                p.setBrush(QColor(24, 28, 36, 190))
+                p.setPen(QPen(QColor("#3a4356"), 2))
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2, ctl.h / 2)
+                p.setBrush(QColor("#5a6478") if not lit else QColor("#3d7eff"))
+                p.setPen(Qt.NoPen)
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w * 0.32, ctl.h * 0.32)
+            else:
+                p.setBrush(QColor("#3d7eff") if lit else QColor(32, 37, 48, 205))
+                p.setPen(QPen(QColor("#4a5468"), 2))
+                p.drawRoundedRect(
+                    ctl.cx - ctl.w / 2, ctl.cy - ctl.h / 2, ctl.w, ctl.h, 10, 10
+                )
+                p.setPen(QColor("#e6eaf2"))
+                f = QFont()
+                f.setPointSizeF(max(8.0, m * 0.022))
+                f.setBold(True)
+                p.setFont(f)
+                p.drawText(
+                    int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
+                    int(ctl.w), int(ctl.h), Qt.AlignCenter, ctl.label,
+                )
+
+    def _paint_pad(self, p: QPainter, ctl: Control, m: float, lit: bool):
+        f = QFont()
+        f.setPointSizeF(max(8.0, m * 0.024))
+        f.setBold(True)
+        p.setFont(f)
+
+        if ctl.kind == "dpad":
+            arm = ctl.w * 0.115
+            for name, dx, dy, arrow in (
+                ("up", 0, -1, "\u25b2"), ("down", 0, 1, "\u25bc"),
+                ("left", -1, 0, "\u25c0"), ("right", 1, 0, "\u25b6"),
+            ):
+                x = ctl.cx + dx * ctl.w * 0.235
+                y = ctl.cy + dy * ctl.h * 0.235
+                p.setBrush(QColor("#3d7eff") if lit else QColor(44, 51, 65, 220))
+                p.setPen(QPen(QColor("#4a5468"), 1))
+                p.drawRoundedRect(x - arm, y - arm, arm * 2, arm * 2, 8, 8)
+                p.setPen(QColor("#e6eaf2"))
+                p.drawText(int(x - arm), int(y - arm), int(arm * 2), int(arm * 2),
+                           Qt.AlignCenter, arrow)
+            return
+
+        # face: the 360 layout, Y over X, A under B
+        r = ctl.w * 0.115
+        for name, label, dx, dy in (
+            ("north", "Y", 0, -1), ("south", "A", 0, 1),
+            ("west", "X", -1, 0), ("east", "B", 1, 0),
+        ):
+            x = ctl.cx + dx * ctl.w * 0.20
+            y = ctl.cy + dy * ctl.h * 0.20
+            p.setBrush(QColor("#3d7eff") if lit else QColor(44, 51, 65, 220))
+            p.setPen(QPen(QColor("#4a5468"), 1))
+            p.drawEllipse(QPointF(x, y), r, r)
+            p.setPen(QColor("#e6eaf2"))
+            p.drawText(int(x - r), int(y - r), int(r * 2), int(r * 2), Qt.AlignCenter, label)
+
+    # ---- input ----------------------------------------------------------------------------
+    def _press(self, ctl: Control, p: QPointF):
+        ctl.held = True
+        if ctl.kind == "button":
+            self.pad.key(BTN[ctl.name], True)
+        elif ctl.kind == "trigger":
+            self.pad.trigger(TRG[ctl.name], True)
+        elif ctl.kind == "stick":
+            ctl.origin = QPointF(p)
+            self._stick_move(ctl, p)
+        elif ctl.kind == "dpad":
+            self._dpad_move(ctl, p)
+        elif ctl.kind == "face":
+            self._face_press(ctl, p)
+        self.update()
+
+    def _release(self, ctl: Control):
+        ctl.held = False
+        ctl.touch_id = None
+        if ctl.kind == "button":
+            self.pad.key(BTN[ctl.name], False)
+        elif ctl.kind == "trigger":
+            self.pad.trigger(TRG[ctl.name], False)
+        elif ctl.kind == "stick":
+            self.pad.stick(*STK[ctl.name], 0.0, 0.0)
+        elif ctl.kind == "dpad":
+            self.pad.hat(0, 0)
+        elif ctl.kind == "face":
+            for key in FACE.get(ctl.name, {}).values():
+                self.pad.key(key, False)
+        self.update()
+
+    def _dpad_move(self, ctl: Control, p: QPointF):
+        dx, dy = p.x() - ctl.cx, p.y() - ctl.cy
+        # 8-way, with the dead centre in the middle of the cross meaning "not pressed".
+        if abs(dx) < ctl.w * 0.06 and abs(dy) < ctl.h * 0.06:
+            self.pad.hat(0, 0)
+            return
+        hx = 0 if abs(dx) < ctl.w * 0.10 else (1 if dx > 0 else -1)
+        hy = 0 if abs(dy) < ctl.h * 0.10 else (1 if dy > 0 else -1)
+        self.pad.hat(hx, hy)
+
+    def _face_press(self, ctl: Control, p: QPointF):
+        dx, dy = p.x() - ctl.cx, p.y() - ctl.cy
+        if abs(dx) < ctl.w * 0.05 and abs(dy) < ctl.h * 0.05:
+            return  # dead centre between the four
+        label = ("north" if dy < 0 else "south") if abs(dy) >= abs(dx) else ("west" if dx < 0 else "east")
+        key = FACE[ctl.name].get(label)
+        if key is not None:
+            self.pad.key(key, True)
+
+    def _stick_move(self, ctl: Control, p: QPointF):
+        r = ctl.w * 0.42
+        dx = (p.x() - ctl.origin.x()) / r
+        dy = (p.y() - ctl.origin.y()) / r
+        mag = (dx * dx + dy * dy) ** 0.5
+        if mag < DEADZONE:
+            self.pad.stick(*STK[ctl.name], 0.0, 0.0)
+            return
+        if mag > 1.0:
+            dx, dy = dx / mag, dy / mag
+        self.pad.stick(*STK[ctl.name], dx, dy)
+
+    def event(self, ev):
+        t = ev.type()
+        if t in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
+            if t == QEvent.TouchBegin:
+                for pt in ev.points():
+                    ctl = self._control_at(pt.position())
+                    if ctl is not None and ctl.touch_id is None:
+                        ctl.touch_id = pt.id()
+                        self.active[pt.id()] = ctl
+                        self._press(ctl, pt.position())
+            elif t == QEvent.TouchUpdate:
+                for pt in ev.points():
+                    ctl = self.active.get(pt.id())
+                    if ctl is None:
+                        continue
+                    if ctl.kind == "stick":
+                        self._stick_move(ctl, pt.position())
+                    elif ctl.kind == "dpad":
+                        self._dpad_move(ctl, pt.position())
+            else:
+                for pt in ev.points():
+                    ctl = self.active.pop(pt.id(), None)
+                    if ctl is None:
+                        continue
+                    if ctl.kind == "face" and t == QEvent.TouchEnd:
+                        # a face button is pressed by the quadrant the finger lands in and
+                        # released with the finger, so nothing extra to do here
+                        pass
+                    self._release(ctl)
+            ev.accept()
+            return True
+        return super().event(ev)
+
+
+class PadWindow(QWidget):
+    def __init__(self, pad: VirtualPad):
+        super().__init__()
+        self.pad = pad
+        self.setWindowTitle("Kettle On-Screen Pad")
+        # Frameless and non-activating, exactly as dockpad: the pad must never take focus from
+        # the game or the window behind it.
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.surface = PadSurface(pad)
+        self.surface.setParent(self)
+        self.surface.resize(self.size())
+
+    def resizeEvent(self, ev):
+        self.surface.resize(self.size())
+        super().resizeEvent(ev)
+
+
+# name -> evdev button, for the controls that map one to one
+BTN = {
+    "guide": e.BTN_MODE,
+    "select": e.BTN_SELECT,
+    "start": e.BTN_START,
+    "L1": e.BTN_TL,
+    "R1": e.BTN_TR,
+}
+TRG = {"L2": e.ABS_Z, "R2": e.ABS_RZ}
+STK = {"lstick": (e.ABS_X, e.ABS_Y), "rstick": (e.ABS_RX, e.ABS_RY)}
+FACE = {
+    "face": {
+        "north": e.BTN_NORTH,
+        "south": e.BTN_SOUTH,
+        "west": e.BTN_WEST,
+        "east": e.BTN_EAST,
+    }
+}
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    pad = VirtualPad()
+    window = PadWindow(pad)
+    app.aboutToQuit.connect(pad.close)
+
+    state = {"visible": False, "pads": 0}
+
+    def panels():
+        """The internal panel, and an external display if one is attached."""
+        internal = external = None
+        for s in QGuiApplication.screens():
+            name = s.name()
+            if name.startswith("DSI-"):
+                internal = s
+            elif name.startswith(("DP-", "HDMI-")):
+                external = s
+        return internal, external
+
+    def sync():
+        # A real pad outranks the on-screen one: hide and let go of the device, so nothing doubles
+        # its input. It is checked every tick, not just at start, because a controller is usually
+        # plugged in while the pad is already showing.
+        pads = real_gamepads()
+        state["pads"] = len(pads)
+        internal, external = panels()
+        # Undocked, the panel IS the screen the desktop is on: covering it with a pad would hide
+        # everything and leave no way to use the device. The pad is for the docked case, where the
+        # panel is a spare touch surface and the real screen is elsewhere -- the same condition
+        # dockpad works under.
+        want = len(pads) == 0 and internal is not None and external is not None
+        screen = internal
+
+        if want and screen is not None:
+            if not state["visible"]:
+                if not pad.open():
+                    return
+                window.setGeometry(screen.geometry())
+                window.showFullScreen()
+                window.raise_()
+                state["visible"] = True
+                log("showing (no gamepad connected)")
+                return
+            if window.screen() is not screen:
+                window.setGeometry(screen.geometry())
+                window.showFullScreen()
+            return
+
+        if state["visible"]:
+            window.hide()
+            pad.close()
+            state["visible"] = False
+            if pads:
+                log("hidden (gamepad connected)")
+            elif internal is None or external is None:
+                log("hidden (not docked: the panel is the screen in use)")
+
+    timer = QTimer()
+    timer.timeout.connect(sync)
+    timer.start(2000)
+    QTimer.singleShot(300, sync)
+
+    # Qt hides nothing on its own; without this a plugged pad would leave the window up until the
+    # next tick, which is fine, but a screen change would leave it the wrong size for longer.
+    app.screenAdded.connect(lambda _s: QTimer.singleShot(400, sync))
+    app.screenRemoved.connect(lambda _s: QTimer.singleShot(200, sync))
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
