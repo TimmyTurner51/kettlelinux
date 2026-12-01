@@ -965,12 +965,23 @@ class PadWindow(QWidget):
             wid = int(self.winId())
         except Exception:
             return False
-        ok = True
-        for prop, val in (("STEAM_OVERLAY", "1"), ("STEAM_INPUT_FOCUS", "2")):
-            r = subprocess.run(["xprop", "-id", str(wid), "-f", prop, "32c", "-set", prop, val],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            ok = ok and r.returncode == 0
-        log("gamescope overlay props: %s" % ("set" if ok else "FAILED"))
+        try:
+            ok = True
+            for prop, val in (("STEAM_OVERLAY", "1"), ("STEAM_INPUT_FOCUS", "2")):
+                r = subprocess.run(["xprop", "-id", str(wid), "-f", prop, "32c", "-set", prop, val],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                ok = ok and r.returncode == 0
+        except (OSError, ValueError) as ex:
+            # OSError here means xprop is missing. Say so plainly: without these properties the
+            # window is an ordinary client and gamescope paints it *under* the game, so the pad
+            # would appear not to exist, with nothing on screen to suggest why.
+            log("gamescope overlay props FAILED (%r); is xorg-xprop installed?" % (ex,))
+            return False
+        if ok:
+            log("gamescope overlay props: set")
+        else:
+            log("gamescope overlay props FAILED (xprop could not set them); "
+                "the pad will not appear over a game")
         return ok
 
     def use_gamescope_overlay(self):

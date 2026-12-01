@@ -1,0 +1,22 @@
+[Unit]
+Description=Kettle On-Screen Pad in Game Mode (gamescope overlay)
+# Game Mode needs its own unit because the pad reaches the screen by a different route there: the
+# window carries STEAM_OVERLAY=1 / STEAM_INPUT_FOCUS=2 and gamescope composites it above the game.
+# Bound to the session target, so it starts and stops with Game Mode and never runs beside the
+# Desktop Mode instance.
+PartOf=gamescope-session.target
+# gamescope-onready (run by gamescope-session.service, which is Type=notify) imports DISPLAY and
+# the gamescope variables into the user manager before signalling ready, so starting after it is
+# what makes DISPLAY available here without hardcoding a display number.
+After=gamescope-session.service
+
+[Service]
+# Game Mode is Xwayland: the overlay atoms are X properties, so the X11 platform plugin is
+# required. Without it Qt would try Wayland, where there is no gamescope surface to attach to.
+Environment=QT_QPA_PLATFORM=xcb
+ExecStart=/usr/lib/kettle/onscreen-pad
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=gamescope-session.target

@@ -258,3 +258,9 @@ kettle-lepton
 # the tool is cloned per user on first boot and set as the default for every app once, so
 # reselecting another Proton in Steam's UI is always possible.
 kettle-proton-fh6
+
+# xprop: the on-screen pad marks its window as a gamescope overlay with STEAM_OVERLAY and
+# STEAM_INPUT_FOCUS, which are plain X properties and are set with xprop. Nothing else in the
+# image guarantees it -- it arrived only as a dependency of the Decky plugins, so a build without
+# those would have left the pad invisible over a game with no error to show for it.
+xorg-xprop

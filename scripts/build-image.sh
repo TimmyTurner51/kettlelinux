@@ -324,6 +324,10 @@ if [ -e /usr/lib/kettle/dockpad ]; then
 fi
 if [ -e /usr/lib/kettle/onscreen-pad ]; then
     systemctl --global enable kettle-onscreen-pad.service >/dev/null 2>&1
+    # Game Mode reaches the screen by a different route (gamescope overlay atoms), so it needs its
+    # own unit; enabled separately because it only applies where game mode exists.
+    [ -e /usr/lib/systemd/user/kettle-onscreen-pad-gamescope.service ] &&
+        systemctl --global enable kettle-onscreen-pad-gamescope.service >/dev/null 2>&1
 fi
 systemctl mask systemd-firstboot.service >/dev/null 2>&1
 # Arch's maintenance timers have nothing to do on an image OS (no pacman keyring to refresh,
