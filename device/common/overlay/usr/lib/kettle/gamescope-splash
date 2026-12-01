@@ -14,6 +14,14 @@ QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_IM_MODULE= \
   qml6 /usr/share/kettle/gamescope-splash.qml >/dev/null 2>&1 &
 splash=$!
 wid=
+# Settle gate. A device that forces Steam's internal resolution (nx729j's kettle-steam-native-ui)
+# has that service in this unit's steam.service.wants, so the check below is static -- no race with
+# the session starting. Steam then draws its first frames at its capped size and visibly resizes
+# when the forced one lands, so hold the logo until the service reports the size applied (it
+# touches $ready). Never hold past the timeout: if the service fails, the logo must still go.
+settle_gate=/usr/lib/systemd/user/steam.service.wants/kettle-steam-native-ui.service
+settle_ready="${XDG_RUNTIME_DIR:-/tmp}/kettle/steam-ui.ready"
+settle_deadline=
 focusable() {   # "window appid pid" per line
   xprop -root GAMESCOPE_FOCUSABLE_WINDOWS 2>/dev/null | sed -n 's/.*= //p' | tr -d ' ' |
     tr ',' '\n' | paste -d' ' - - -
@@ -28,6 +36,14 @@ for _ in $(seq 1200); do
     fi
   elif focusable | awk -v p="$splash" '$3 != p { found = 1 } END { exit !found }' ||
        xprop -root GAMESCOPECTRL_BASELAYER_APPID 2>/dev/null | grep -q '= [0-9]'; then
+    if [ -e "$settle_gate" ] && [ ! -e "$settle_ready" ]; then
+      [ -n "$settle_deadline" ] || settle_deadline=$(( SECONDS + ${KETTLE_SPLASH_SETTLE_TIMEOUT:-40} ))
+      if [ "$SECONDS" -lt "$settle_deadline" ]; then
+        sleep 0.2
+        continue
+      fi
+      echo "gamescope-splash: no $settle_ready after ${KETTLE_SPLASH_SETTLE_TIMEOUT:-40}s, dropping the logo" >&2
+    fi
     sleep 1   # let the new window's first frame through before the logo goes
     break
   fi

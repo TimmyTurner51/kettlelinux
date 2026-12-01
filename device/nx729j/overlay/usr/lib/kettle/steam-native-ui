@@ -7,6 +7,15 @@
 # and resolution instead of forcing 2480x1116.
 W=${KETTLE_STEAM_UI_WIDTH:-2480} H=${KETTLE_STEAM_UI_HEIGHT:-1116}
 
+# Tell gamescope-splash when the forced size has actually landed: until then Steam is drawing at
+# its capped resolution and resizes visibly when the forced one arrives. The splash holds its
+# logo on this file (see its settle gate), so poll fast until it exists and 2s afterwards.
+RT="${XDG_RUNTIME_DIR:-/tmp}/kettle"
+mkdir -p "$RT" 2>/dev/null
+READY="$RT/steam-ui.ready"
+rm -f "$READY" 2>/dev/null
+poll=0.2
+
 ext_connected() {
   local s
   for s in /sys/class/drm/card*-DP-*/status /sys/class/drm/card*-HDMI-*/status; do
@@ -36,7 +45,7 @@ ext_mode() {
 
 last=
 last_ext=-1
-while sleep 2; do
+while sleep "$poll"; do
   if ext_connected; then
     cur_ext=1
     read -r EW EH <<<"$(ext_mode)"
@@ -73,5 +82,9 @@ while sleep 2; do
     r=$(python3 /usr/lib/kettle/steam-cdp SharedJSContext "$js" 2>&1) || r="cdp failed: $(tail -n1 <<<"$r")"
     [ "$r" != "$last" ] && echo "steam-native-ui: $r" && last=$r
     [[ "$r" == *"applied"* || "$r" == *"already"* ]] && last_ext=$cur_ext
+    if [[ "$r" == *"applied"* || "$r" == *"already"* ]] && [ ! -e "$READY" ]; then
+      : > "$READY" 2>/dev/null
+      poll=2
+    fi
   fi
 done
