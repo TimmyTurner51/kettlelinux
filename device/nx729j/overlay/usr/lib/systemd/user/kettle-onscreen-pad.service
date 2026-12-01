@@ -1,7 +1,9 @@
 [Unit]
 Description=Kettle On-Screen Pad (the phone's panel as a gamepad when no controller is attached)
-# Desktop Mode only. A game running as a gamescope client in Game Mode is not covered: gamescope
-# shows the focused window and gives input to it, so an overlay there needs gamescope-side support.
+# Both sessions, by different means: Desktop Mode uses a KWin input region so the gaps between the
+# controls pass touches through, and Game Mode uses gamescope's overlay atoms (STEAM_OVERLAY=1,
+# STEAM_INPUT_FOCUS=2) so the window is painted over the game and takes touch while the keyboard
+# stays with the game. The script picks the right one at runtime.
 PartOf=plasma-workspace.target
 After=plasma-workspace.target
 After=plasma-kwin_wayland.service
