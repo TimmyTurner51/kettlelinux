@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=On-Screen Pad Layout
+Comment=Arrange the buttons of the on-screen controller
+Exec=/usr/lib/kettle/onscreen-pad --edit
+Icon=input-gaming
+Terminal=false
+Categories=Settings;Game;
+Keywords=gamepad;controller;layout;onscreen;

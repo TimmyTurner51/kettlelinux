@@ -20,22 +20,155 @@ underneath. The layout is also compact, keeping the middle of the screen clear s
 visible. Docked, the panel is a spare surface with nothing competing for it, so the layout is the
 larger one and the whole panel is usable.
 
-Scope: compositors that honour the input region (KWin: Desktop Mode, and Game Mode's nested
-desktop). A game running as a gamescope client in Game Mode is NOT covered: gamescope shows the
-focused window and gives input to it, so an overlay there needs gamescope-side support.
+Session handling, and why both are cheap:
+
+  Desktop Mode (KWin) -- the window covers the panel and setMask restricts the input region, so
+  the gaps pass touches through. QWindow::setMask is the documented input-region hint.
+
+  Game Mode (gamescope) -- an Xwayland window carrying STEAM_OVERLAY=1 is painted by gamescope
+  *after* the focused game, which is what puts it on top. STEAM_INPUT_FOCUS=2 sends pointer and
+  touch to the window but keeps the *keyboard* with the game (steamcompmgr's
+  "inputFocusMode == 2 -> keyboardFocusWin = focusWindow"), so the pad cannot steal typing from
+  Steam or the game. Both are upstream 3.16.30 behaviour, so no gamescope patch is needed, and
+  in Game Mode no input mask is used: a fullscreen overlay taking every touch is correct there,
+  because the game reads the uinput pad rather than the screen.
+
+How it knows which session it is in: SDL_VIDEODRIVER/WAYLAND_DISPLAY/gamescope's control socket
+are absent in the nested X session, so the atom check is done by trying it -- xprop succeeds or
+fails -- rather than by guessing from environment variables.
+
+Arranging the pad: there is one layout for undocked ("compact") and one for docked ("full"), and
+both are built from fractions rather than pixels, so they hold their proportions on any panel.
+Overrides live in ~/.config/kettle/onscreen-pad.json and are read at startup:
+
+  { "compact": { "dpad": {"x": 0.175, "y": 0.44, "w": 0.376, "h": 0.376}, ... } }
+
+x/y are fractions of the panel width/height, w/h are fractions of the SHORT edge. Any property
+left out keeps its default, so a file written by an older version still works.
+
+`onscreen-pad --edit` opens the arrangement editor in Desktop Mode, or use the
+"On-Screen Pad Layout" launcher. Drag to move, wheel to resize, arrows to nudge (Shift for fine).
+The editor draws with the same PadSurface the pad uses, so what it shows is what appears in Game
+Mode. It is deliberately a separate, hand-started mode: a layout is set up once, and the pad has
+no business opening windows on the panel while a game is running.
 """
+import glob
 import os
+import subprocess
 import sys
-import time
 
 import evdev
 from evdev import UInput, ecodes as e
-from PySide6.QtCore import QEvent, QRect, QTimer, Qt, QPointF
+import json
+
+from PySide6.QtCore import QEvent, QFileSystemWatcher, QPointF, QRect, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QRegion
-from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 # The pad's own name, so it is never mistaken for the physical pad whose absence is the whole
 # reason it is showing. Matched as a prefix.
+# Where the user's own arrangement lives. Inside the home directory on purpose: it is a
+# preference, not a package file, so editing it must not need root and must survive updates.
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or
+                          os.path.expanduser("~/.config"), "kettle")
+LAYOUT_PATH = os.path.join(CONFIG_DIR, "onscreen-pad.json")
+
+
+def load_layout():
+    """Read the saved layout, tolerating anything: a broken file must never stop the pad.
+
+    Shape: {"compact": {"dpad": {"x": 0.175, "y": 0.44, "w": 0.376, "h": 0.376}, ...}, ...}
+    x/y are fractions of the panel width/height; w/h are fractions of the SHORT edge, so an
+    arrangement keeps its proportions on any panel.
+    """
+    try:
+        with open(LAYOUT_PATH) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if isinstance(v, dict)}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as ex:
+        # Deliberately not log(): STORE is built at import time, before log() exists, and a
+        # malformed layout file must degrade to defaults rather than raise on startup.
+        sys.stderr.write("onscreen-pad: layout file unusable (%r), using defaults\n" % (ex,))
+    return {}
+
+
+def save_layout(data):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = LAYOUT_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, LAYOUT_PATH)  # atomic, so a reader never sees half a file
+
+
+STORE = load_layout()
+
+
+def reload_layout():
+    global STORE
+    STORE = load_layout()
+    return STORE
+
+
+def default_layout(mode):
+    """The built-in arrangement, as fractions (see load_layout for the units).
+
+    Sizes are fractions of the SHORT edge because that is what a thumb spans. Clusters sit near
+    0.40 of it: on a 2480x1116 panel that is a ~26 mm target, roughly a thumb pad. Placement puts
+    the clusters toward the outer corners the thumbs reach, the shoulders on the top edge, the
+    sticks low and the middle of the picture clear (undocked, the game IS the screen).
+    """
+    # docked gets slightly more mass; the phone is held differently
+    k = 1.0 if mode != "compact" else 0.94
+    cluster = 0.40 * k
+    stick = 0.38 * k
+    sk_w, sk_h = 0.225 * k, 0.105 * k
+    sm_w, sm_h = 0.100 * k, 0.095 * k
+    return {
+        "L1": dict(x=0.075, y=0.085, w=sk_w, h=sk_h),
+        "L2": dict(x=0.185, y=0.085, w=sk_w, h=sk_h),
+        "R1": dict(x=0.925, y=0.085, w=sk_w, h=sk_h),
+        "R2": dict(x=0.815, y=0.085, w=sk_w, h=sk_h),
+        "dpad": dict(x=0.175, y=0.440, w=cluster, h=cluster),
+        "face": dict(x=0.825, y=0.440, w=cluster, h=cluster),
+        "lstick": dict(x=0.310, y=0.775, w=stick, h=stick),
+        "rstick": dict(x=0.690, y=0.775, w=stick, h=stick),
+        "select": dict(x=0.455, y=0.925, w=sm_w, h=sm_h),
+        "guide": dict(x=0.500, y=0.925, w=sm_w * 0.72, h=sm_h),
+        "start": dict(x=0.545, y=0.925, w=sm_w, h=sm_h),
+    }
+
+
+def resolved_layout(mode):
+    """Defaults with the user's saved values on top, per control and per property.
+
+    Merging property by property (rather than replacing a control wholesale) means a saved file
+    from an older version still works: any property it does not mention keeps the default.
+    """
+    base = default_layout(mode)
+    saved = STORE.get(mode) or {}
+    for name, vals in saved.items():
+        if name not in base or not isinstance(vals, dict):
+            continue
+        for key in ("x", "y", "w", "h"):
+            v = vals.get(key)
+            if isinstance(v, (int, float)):
+                base[name][key] = float(v)
+    return base
+
+
 PAD_NAME = "Kettle On-Screen Pad"
 
 # Reported identity: an Xbox 360 wired pad. See the module docstring for why.
@@ -70,6 +203,17 @@ ABS_SPECS = (
 )
 
 
+def blend(a, b, t):
+    """Mix two colours; t=0 gives a, t=1 gives b."""
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        int(a.red() + (b.red() - a.red()) * t),
+        int(a.green() + (b.green() - a.green()) * t),
+        int(a.blue() + (b.blue() - a.blue()) * t),
+        int(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
+
+
 def log(msg):
     print(f"onscreen-pad: {msg}", flush=True)
 
@@ -79,6 +223,7 @@ class VirtualPad:
 
     def __init__(self):
         self.ui = None
+        self.created_path = None
         self._held = set()
         self._hat = (0, 0)
 
@@ -101,7 +246,8 @@ class VirtualPad:
             log(f"cannot create the pad: {type(ex).__name__}: {ex}")
             self.ui = None
             return False
-        log(f"pad up: {self.ui.device.path}")
+        self.created_path = self.ui.device.path
+        log(f"pad up: {self.created_path}")
         return True
 
     def close(self):
@@ -117,6 +263,7 @@ class VirtualPad:
         except Exception:
             pass
         self.ui = None
+        self.created_path = None
         self._held.clear()
         self._hat = (0, 0)
 
@@ -157,8 +304,16 @@ class VirtualPad:
         self.ui.syn()
 
 
-def real_gamepads():
-    """Gamepads that are not ours. A pad that appeared after this one must still hide it."""
+def real_gamepads(ours_path=None):
+    """Gamepads that are not ours. A pad that appeared after this one must still hide it.
+
+    Identifying our own device by name is not enough: it deliberately announces itself as an
+    Xbox 360 pad, and uinput gives a second device with a duplicated name a " 0" suffix and an
+    empty phys -- a leftover like that would count as a real pad and hide the pad forever, which
+    is exactly what happened once. So the exact node this process created is excluded by path,
+    and a device with our emulated name and no phys at all is treated as a synthetic leftover
+    rather than a controller (a physically attached pad always has a phys).
+    """
     found = []
     for path in evdev.list_devices():
         try:
@@ -172,7 +327,13 @@ def real_gamepads():
             # The pad announces itself as an Xbox 360 pad (see the module docstring), so its NAME
             # is no use for telling it apart -- it would count as the very pad it is standing in
             # for and hide itself. phys is ours to set, so that is what gets checked.
-            ours = dev.name.startswith(PAD_NAME) or dev.phys.startswith(PAD_NAME)
+            ours = (
+                (ours_path is not None and path == ours_path)
+                or dev.name.startswith(PAD_NAME)
+                or dev.phys.startswith(PAD_NAME)
+                # synthetic leftover of this program: our emulated name, no phys at all
+                or (dev.phys == "" and dev.name.startswith(PAD_EMULATE_NAME))
+            )
             if is_pad and not ours:
                 found.append(dev)
             else:
@@ -195,6 +356,17 @@ class Control:
         self.held = False
         self.touch_id = None
         self.origin = QPointF(cx, cy)
+        # Animation state. v eases 0 -> 1 while pressed and back out on release; (kx, ky) is the
+        # stick knob's offset from centre as a fraction of travel, so it can lag the finger
+        # slightly and spring home instead of teleporting.
+        self.v = 0.0
+        self.pending = False
+        self.kx = 0.0
+        self.ky = 0.0
+        # Clusters (D-pad, face buttons) hold four separate buttons under one circle, so each
+        # button animates on its own. Without this, pressing "up" lit all four arrows.
+        self.sub = {}
+        self.hot = set()
 
     def contains(self, p: QPointF) -> bool:
         if self.circle:
@@ -220,67 +392,47 @@ class PadSurface(QWidget):
         self.dim = 1.0 if mode == "full" else 0.72
         self.controls = []
         self.active = {}  # touch id -> Control
+        # Editing mode. None means the surface is a live pad; an owning editor switches it into
+        # a layout editor, where pointer input rearranges controls instead of pressing them.
+        self.editor = None
+        self.selected = None
+        self._drag = None
+        # One timer for the whole surface: 16 ms while anything is moving, stopped once everything
+        # has settled. Always-on repainting would keep the GPU busy for no reason on a phone.
+        self._anim = QTimer(self)
+        self._anim.timeout.connect(self._tick)
+        self._anim.setInterval(16)
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setFocusPolicy(Qt.NoFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setStyleSheet("background: transparent;")
         self.build()
 
+    def _layout(self, w, h, m):
+        """Turn the stored fractions into pixel positions for this panel size."""
+        kinds = {
+            "L1": "button", "L2": "trigger", "R1": "button", "R2": "trigger",
+            "dpad": "dpad", "face": "face",
+            "lstick": "stick", "rstick": "stick",
+            "select": "button", "guide": "button", "start": "button",
+        }
+        labels = {"L1": "L1", "L2": "L2", "R1": "R1", "R2": "R2",
+                  "select": "SEL", "start": "STA", "guide": "\u25cf"}
+        circles = {"dpad", "face", "lstick", "rstick"}
+        out = []
+        for name, f in resolved_layout(self.mode).items():
+            out.append(Control(
+                name, labels.get(name, ""), kinds[name],
+                w * f["x"], h * f["y"], m * f["w"], m * f["h"],
+                circle=name in circles,
+            ))
+        return out
+
     def build(self):
         """Lay the pad out from the widget's own size, so it fits any panel."""
         w, h = max(self.width(), 1), max(self.height(), 1)
         self._built_for = (w, h)
-        m = min(w, h)
-        if self.mode == "compact":
-            self._build_compact(w, h, m)
-        else:
-            self._build_full(w, h, m)
-
-    def _build_compact(self, w, h, m):
-        """Undocked: the panel is the game's screen, so the controls hug the edges and the middle
-        stays clear. Both thumb clusters are stacked down each side -- stick over D-pad and face
-        buttons -- which is where the thumbs already rest holding the phone."""
-        stick_r = m * 0.15
-        pad_r = m * 0.11
-        key_w, key_h = m * 0.12, m * 0.07
-        c = [
-            Control("lstick", "", "stick", w * 0.16, h * 0.58, stick_r, stick_r, circle=True),
-            Control("dpad", "", "dpad", w * 0.16, h * 0.88, pad_r, pad_r, circle=True),
-            Control("rstick", "", "stick", w * 0.84, h * 0.58, stick_r, stick_r, circle=True),
-            Control("face", "", "face", w * 0.84, h * 0.88, pad_r, pad_r, circle=True),
-            Control("L1", "L1", "button", w * 0.07, h * 0.08, key_w, key_h),
-            Control("L2", "L2", "trigger", w * 0.23, h * 0.08, key_w, key_h),
-            Control("R1", "R1", "button", w * 0.93, h * 0.08, key_w, key_h),
-            Control("R2", "R2", "trigger", w * 0.77, h * 0.08, key_w, key_h),
-            Control("select", "SEL", "button", w * 0.42, h * 0.08, key_w * 0.8, key_h),
-            Control("start", "STA", "button", w * 0.58, h * 0.08, key_w * 0.8, key_h),
-            Control("guide", "\u25cf", "button", w * 0.50, h * 0.94, key_w * 0.6, key_h * 0.9),
-        ]
-        self.controls = c
-
-    def _build_full(self, w, h, m):
-        pad_r = m * 0.30
-        stick_r = m * 0.26
-        key_w, key_h = m * 0.16, m * 0.10
-
-        c = []
-        # D-pad and left stick on the left, face buttons and right stick on the right, which is
-        # what a hand expects; the two shoulder pairs live along the top edge.
-        c.append(Control("dpad", "", "dpad", w * 0.13, h * 0.42, pad_r, pad_r, circle=True))
-        c.append(Control("lstick", "", "stick", w * 0.13, h * 0.80, stick_r, stick_r, circle=True))
-        c.append(Control("face", "", "face", w * 0.87, h * 0.42, pad_r, pad_r, circle=True))
-        c.append(Control("rstick", "", "stick", w * 0.87, h * 0.80, stick_r, stick_r, circle=True))
-
-        c.append(Control("L1", "L1", "button", w * 0.10, h * 0.10, key_w, key_h))
-        c.append(Control("R1", "R1", "button", w * 0.90, h * 0.10, key_w, key_h))
-        c.append(Control("L2", "L2", "trigger", w * 0.24, h * 0.10, key_w, key_h))
-        c.append(Control("R2", "R2", "trigger", w * 0.76, h * 0.10, key_w, key_h))
-
-        c.append(Control("select", "SELECT", "button", w * 0.38, h * 0.86, key_w * 1.4, key_h * 0.9))
-        c.append(Control("start", "START", "button", w * 0.62, h * 0.86, key_w * 1.4, key_h * 0.9))
-        c.append(Control("guide", "\u25cf", "button", w * 0.50, h * 0.10, key_w * 0.8, key_h))
-
-        self.controls = c
+        self.controls = self._layout(w, h, min(w, h))
 
     def _ensure_layout(self):
         # Rebuilding rather than scaling a fixed layout: the panel's orientation can change under
@@ -289,6 +441,47 @@ class PadSurface(QWidget):
         # the event arriving, which would leave every centre off the real screen.
         if getattr(self, "_built_for", None) != (self.width(), self.height()):
             self.build()
+
+    def _animate(self):
+        if not self._anim.isActive():
+            self._anim.start()
+
+    def _tick(self):
+        """Advance every control's animation one step and repaint if anything moved."""
+        busy = False
+        for ctl in self.controls:
+            target = 1.0 if (ctl.held or ctl.pending) else 0.0
+            # ease out: fast start, soft landing, which is what a physical button feels like
+            step = 0.28 if target > ctl.v else 0.22
+            if abs(target - ctl.v) > 0.001:
+                ctl.v += (target - ctl.v) * step
+                busy = True
+            else:
+                ctl.v = target
+            for name in set(ctl.sub) | ctl.hot:
+                cur = ctl.sub.get(name, 0.0)
+                tgt = 1.0 if name in ctl.hot else 0.0
+                if abs(tgt - cur) > 0.001:
+                    ctl.sub[name] = cur + (tgt - cur) * (0.30 if tgt > cur else 0.22)
+                    busy = True
+                else:
+                    ctl.sub[name] = tgt
+            if ctl.kind == "stick":
+                if abs(ctl.kx) > 0.002 or abs(ctl.ky) > 0.002:
+                    if not ctl.held:
+                        ctl.kx *= 0.72
+                        ctl.ky *= 0.72
+                    busy = True
+                else:
+                    ctl.kx = ctl.ky = 0.0
+        if busy:
+            self.update()
+        else:
+            self._anim.stop()
+
+    def resizeEvent(self, ev):
+        self.build()
+        super().resizeEvent(ev)
 
     def mask_region(self):
         """The input region: the controls and nothing else.
@@ -310,15 +503,98 @@ class PadSurface(QWidget):
                 region = region.united(QRegion(rect))
         return region
 
+    def place(self, name, x=None, y=None, dw=0.0):
+        """Set a control's position (and optionally size) and rebuild.
+
+        Every path -- drag, wheel, arrow keys -- goes through here so the bounds are enforced in
+        one place. The bounds keep the whole control on the panel, not just its centre: a control
+        whose centre is at x=0 has half of itself off-screen, which puts it out of reach and
+        impossible to drag back. Sizes are fractions of the short edge while x/y are fractions of
+        width/height, so the half-extents have to be converted through the panel size first.
+        """
+        lay = resolved_layout(self.mode)
+        if name not in lay:
+            return
+        f = lay[name]
+        w_px, h_px = max(self.width(), 1), max(self.height(), 1)
+        m = min(w_px, h_px)
+
+        f["w"] = max(0.05, min(1.0, f["w"] + dw))
+        f["h"] = max(0.05, min(1.0, f["h"] + dw))
+
+        half_x = (f["w"] * m) / (2.0 * w_px)
+        half_y = (f["h"] * m) / (2.0 * h_px)
+        if x is not None:
+            f["x"] = x
+        if y is not None:
+            f["y"] = y
+        # a control larger than the panel cannot be placed inside it; centre it instead
+        f["x"] = 0.5 if half_x >= 0.5 else min(max(f["x"], half_x), 1.0 - half_x)
+        f["y"] = 0.5 if half_y >= 0.5 else min(max(f["y"], half_y), 1.0 - half_y)
+
+        STORE.setdefault(self.mode, {})[name] = dict(f)
+        self.build()
+
+    def nudge(self, name, dx=0.0, dy=0.0, dw=0.0):
+        """Relative move/resize, in panel fractions. A thin wrapper over place()."""
+        f = resolved_layout(self.mode).get(name)
+        if f is None:
+            return
+        self.place(name, f["x"] + dx, f["y"] + dy, dw)
+
+    @property
+    def mode_name(self):
+        return self.mode
+
     def set_mode(self, mode):
         if mode != self.mode:
             self.mode = mode
             self.dim = 1.0 if mode == "full" else 0.72
             self.build()
 
-    def resizeEvent(self, ev):
-        self.build()
-        super().resizeEvent(ev)
+    # ---- editing -------------------------------------------------------------------------
+    # These are separate from the touch handlers on purpose: a pad must never treat a mouse as a
+    # finger (a desktop click is not a controller press), and an editor must never emit uinput
+    # events. Keeping the two paths apart makes that impossible by construction.
+    def mousePressEvent(self, ev):
+        if self.editor is None:
+            return super().mousePressEvent(ev)
+        found = self._control_at(ev.position())
+        if found is None:
+            return
+        self.selected = found.name
+        self.editor.picker.setCurrentText(found.name)
+        self._drag = (found.name, ev.position(), resolved_layout(self.mode)[found.name]["x"],
+                      resolved_layout(self.mode)[found.name]["y"])
+        self.update()
+
+    def mouseMoveEvent(self, ev):
+        if self.editor is None or self._drag is None:
+            return super().mouseMoveEvent(ev)
+        name, start_pt, x0, y0 = self._drag
+        w, h = max(self.width(), 1), max(self.height(), 1)
+        dx = (ev.position().x() - start_pt.x()) / w
+        dy = (ev.position().y() - start_pt.y()) / h
+        # Absolute target from where the drag began, not accumulated deltas: accumulation drifts,
+        # and it fights the clamp once the control reaches the edge.
+        self.place(name, x0 + dx, y0 + dy)
+        self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if self.editor is not None and self._drag is not None:
+            self._drag = None
+            f = resolved_layout(self.mode)[self.selected]
+            self.editor.status.setText("%s  x=%.3f y=%.3f w=%.3f"
+                                       % (self.selected, f["x"], f["y"], f["w"]))
+            return
+        super().mouseReleaseEvent(ev)
+
+    def wheelEvent(self, ev):
+        if self.editor is None or self.selected is None:
+            return super().wheelEvent(ev)
+        step = 0.02 if ev.angleDelta().y() > 0 else -0.02
+        self.nudge(self.selected, 0.0, 0.0, step)
+        self.update()
 
     def _control_at(self, p: QPointF):
         self._ensure_layout()
@@ -338,74 +614,104 @@ class PadSurface(QWidget):
         m = min(self.width(), self.height())
 
         for ctl in self.controls:
-            lit = ctl.held
+            v = ctl.v
+            if self.editor is not None and self.selected == ctl.name:
+                p.setPen(QPen(QColor("#ffd166"), 3, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2 + 6, ctl.h / 2 + 6)
+            # Pressed controls ease in: they shrink slightly and brighten, which is the cheapest
+            # way to make a flat drawing feel like a physical button.
+            grow = 1.0 - 0.07 * v
+            halo = blend(QColor(58, 67, 86), QColor(120, 170, 255), v)
             if ctl.kind in ("dpad", "face"):
-                p.setBrush(QColor(24, 28, 36, 190))
-                p.setPen(QPen(QColor("#3a4356"), 2))
-                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2, ctl.h / 2)
-                self._paint_pad(p, ctl, m, lit)
+                p.setBrush(blend(QColor(24, 28, 36, 190), QColor(30, 42, 64, 220), v))
+                p.setPen(QPen(halo, 2 + 1.5 * v))
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2 * grow, ctl.h / 2 * grow)
+                self._paint_pad(p, ctl, m, v)
             elif ctl.kind == "stick":
-                p.setBrush(QColor(24, 28, 36, 190))
-                p.setPen(QPen(QColor("#3a4356"), 2))
-                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2, ctl.h / 2)
-                p.setBrush(QColor("#5a6478") if not lit else QColor("#3d7eff"))
+                p.setBrush(blend(QColor(24, 28, 36, 190), QColor(30, 42, 64, 220), v))
+                p.setPen(QPen(halo, 2 + 1.5 * v))
+                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w / 2 * grow, ctl.h / 2 * grow)
+                # the knob follows the finger and springs back when it lets go
+                kx = ctl.cx + ctl.kx * ctl.w * 0.26
+                ky = ctl.cy + ctl.ky * ctl.h * 0.26
+                p.setBrush(blend(QColor("#5a6478"), QColor("#7fb2ff"), v))
                 p.setPen(Qt.NoPen)
-                p.drawEllipse(QPointF(ctl.cx, ctl.cy), ctl.w * 0.32, ctl.h * 0.32)
+                kr = ctl.w * 0.30 * (1.0 - 0.10 * v)
+                p.drawEllipse(QPointF(kx, ky), kr, kr)
             else:
-                p.setBrush(QColor("#3d7eff") if lit else QColor(32, 37, 48, 205))
-                p.setPen(QPen(QColor("#4a5468"), 2))
-                p.drawRoundedRect(
-                    ctl.cx - ctl.w / 2, ctl.cy - ctl.h / 2, ctl.w, ctl.h, 10, 10
-                )
-                p.setPen(QColor("#e6eaf2"))
+                bw, bh = ctl.w * grow, ctl.h * grow
+                p.setBrush(blend(QColor(32, 37, 48, 205), QColor(61, 126, 255, 235), v))
+                p.setPen(QPen(halo, 2))
+                p.drawRoundedRect(ctl.cx - bw / 2, ctl.cy - bh / 2, bw, bh, 10, 10)
+                p.setPen(blend(QColor("#e6eaf2"), QColor("#ffffff"), v))
                 f = QFont()
                 f.setPointSizeF(max(8.0, m * 0.022))
                 f.setBold(True)
                 p.setFont(f)
                 p.drawText(
-                    int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
-                    int(ctl.w), int(ctl.h), Qt.AlignCenter, ctl.label,
+                    int(ctl.cx - bw / 2), int(ctl.cy - bh / 2),
+                    int(bw), int(bh), Qt.AlignCenter, ctl.label,
                 )
 
-    def _paint_pad(self, p: QPainter, ctl: Control, m: float, lit: bool):
+    def _paint_pad(self, p: QPainter, ctl: Control, m: float, v: float):
         f = QFont()
         f.setPointSizeF(max(8.0, m * 0.024))
         f.setBold(True)
         p.setFont(f)
 
         if ctl.kind == "dpad":
-            arm = ctl.w * 0.115
+            arm = ctl.w * 0.135
             for name, dx, dy, arrow in (
                 ("up", 0, -1, "\u25b2"), ("down", 0, 1, "\u25bc"),
                 ("left", -1, 0, "\u25c0"), ("right", 1, 0, "\u25b6"),
             ):
-                x = ctl.cx + dx * ctl.w * 0.235
-                y = ctl.cy + dy * ctl.h * 0.235
-                p.setBrush(QColor("#3d7eff") if lit else QColor(44, 51, 65, 220))
-                p.setPen(QPen(QColor("#4a5468"), 1))
-                p.drawRoundedRect(x - arm, y - arm, arm * 2, arm * 2, 8, 8)
-                p.setPen(QColor("#e6eaf2"))
-                p.drawText(int(x - arm), int(y - arm), int(arm * 2), int(arm * 2),
+                # 0.31 puts each arm's outer edge at 0.445 of the diameter, so the cross fills the
+                # circle instead of huddling around the middle and leaving an empty ring.
+                x = ctl.cx + dx * ctl.w * 0.310
+                y = ctl.cy + dy * ctl.h * 0.310
+                sv = ctl.sub.get(name, 0.0)
+                p.setBrush(blend(QColor(44, 51, 65, 220), QColor(61, 126, 255, 235), sv))
+                p.setPen(QPen(blend(QColor("#4a5468"), QColor("#7fb2ff"), sv), 1 + 2 * sv))
+                a = arm * (1.0 - 0.10 * sv)
+                p.drawRoundedRect(x - a, y - a, a * 2, a * 2, 8, 8)
+                p.setPen(blend(QColor("#e6eaf2"), QColor("#ffffff"), sv))
+                p.drawText(int(x - a), int(y - a), int(a * 2), int(a * 2),
                            Qt.AlignCenter, arrow)
             return
 
-        # face: the 360 layout, Y over X, A under B
-        r = ctl.w * 0.115
-        for name, label, dx, dy in (
-            ("north", "Y", 0, -1), ("south", "A", 0, 1),
-            ("west", "X", -1, 0), ("east", "B", 1, 0),
+        # face: triangle over cross, square and circle either side -- the PlayStation arrangement.
+        # The symbols are also the pale colours of the real buttons, so the shape is recognisable
+        # at a glance; the evdev codes are unchanged (north/south/west/east), so a game sees the
+        # same pad either way.
+        r = ctl.w * 0.150
+        for name, label, colour, dx, dy in (
+            ("north", "\u25b3", "#3ddc84", 0, -1),
+            ("south", "\u2715", "#6ea2ff", 0, 1),
+            ("west", "\u25a1", "#e58ee5", -1, 0),
+            ("east", "\u25cb", "#ff7b72", 1, 0),
         ):
-            x = ctl.cx + dx * ctl.w * 0.20
-            y = ctl.cy + dy * ctl.h * 0.20
-            p.setBrush(QColor("#3d7eff") if lit else QColor(44, 51, 65, 220))
-            p.setPen(QPen(QColor("#4a5468"), 1))
-            p.drawEllipse(QPointF(x, y), r, r)
-            p.setPen(QColor("#e6eaf2"))
-            p.drawText(int(x - r), int(y - r), int(r * 2), int(r * 2), Qt.AlignCenter, label)
+            # 0.30 + 0.15 radius leaves only ~5% of the diameter to the rim, so the symbols sit
+            # right up against the circle like the real thing
+            x = ctl.cx + dx * ctl.w * 0.300
+            y = ctl.cy + dy * ctl.h * 0.300
+            sv = ctl.sub.get(name, 0.0)
+            p.setBrush(blend(QColor(30, 35, 45, 220), QColor(66, 80, 104, 250), sv))
+            p.setPen(QPen(QColor(colour), 2 + 3 * sv))
+            rr = r * (1.0 - 0.12 * sv)
+            p.drawEllipse(QPointF(x, y), rr, rr)
+            p.setPen(blend(QColor(colour), QColor("#ffffff"), 0.55 * sv))
+            f2 = QFont()
+            f2.setPointSizeF(max(9.0, m * 0.030))
+            f2.setBold(True)
+            p.setFont(f2)
+            p.drawText(int(x - rr), int(y - rr), int(rr * 2), int(rr * 2), Qt.AlignCenter, label)
 
     # ---- input ----------------------------------------------------------------------------
     def _press(self, ctl: Control, p: QPointF):
         ctl.held = True
+        ctl.pending = True
+        self._animate()
         if ctl.kind == "button":
             self.pad.key(BTN[ctl.name], True)
         elif ctl.kind == "trigger":
@@ -421,7 +727,10 @@ class PadSurface(QWidget):
 
     def _release(self, ctl: Control):
         ctl.held = False
+        ctl.pending = False
+        ctl.hot = set()
         ctl.touch_id = None
+        self._animate()
         if ctl.kind == "button":
             self.pad.key(BTN[ctl.name], False)
         elif ctl.kind == "trigger":
@@ -439,17 +748,26 @@ class PadSurface(QWidget):
         dx, dy = p.x() - ctl.cx, p.y() - ctl.cy
         # 8-way, with the dead centre in the middle of the cross meaning "not pressed".
         if abs(dx) < ctl.w * 0.06 and abs(dy) < ctl.h * 0.06:
+            ctl.hot = set()
+            self._animate()
             self.pad.hat(0, 0)
             return
         hx = 0 if abs(dx) < ctl.w * 0.10 else (1 if dx > 0 else -1)
         hy = 0 if abs(dy) < ctl.h * 0.10 else (1 if dy > 0 else -1)
+        ctl.hot = {n for n, on in (("left", hx < 0), ("right", hx > 0),
+                                   ("up", hy < 0), ("down", hy > 0)) if on}
+        self._animate()
         self.pad.hat(hx, hy)
 
     def _face_press(self, ctl: Control, p: QPointF):
         dx, dy = p.x() - ctl.cx, p.y() - ctl.cy
         if abs(dx) < ctl.w * 0.05 and abs(dy) < ctl.h * 0.05:
+            ctl.hot = set()
+            self._animate()
             return  # dead centre between the four
         label = ("north" if dy < 0 else "south") if abs(dy) >= abs(dx) else ("west" if dx < 0 else "east")
+        ctl.hot = {label}
+        self._animate()
         key = FACE[ctl.name].get(label)
         if key is not None:
             self.pad.key(key, True)
@@ -460,10 +778,13 @@ class PadSurface(QWidget):
         dy = (p.y() - ctl.origin.y()) / r
         mag = (dx * dx + dy * dy) ** 0.5
         if mag < DEADZONE:
+            ctl.kx = ctl.ky = 0.0
             self.pad.stick(*STK[ctl.name], 0.0, 0.0)
             return
         if mag > 1.0:
             dx, dy = dx / mag, dy / mag
+        ctl.kx, ctl.ky = dx, dy
+        self._animate()
         self.pad.stick(*STK[ctl.name], dx, dy)
 
     def event(self, ev):
@@ -500,10 +821,125 @@ class PadSurface(QWidget):
         return super().event(ev)
 
 
+class LayoutEditor(QWidget):
+    """A Desktop Mode window for arranging the pad without editing numbers.
+
+    Dragging is the point: the saved file is fractions, and nobody should have to reason about
+    those. Each control can be dragged, and the wheel resizes it, so the arrangement is adjusted
+    by looking at it. Mirrors the pad, so it is drawn by the same PadSurface and cannot drift
+    from what actually appears in Game Mode.
+    """
+
+    STEP = 0.005          # one nudge, in panel fractions
+    STEP_FINE = 0.001
+
+    def __init__(self, mode="compact"):
+        super().__init__()
+        self.mode = mode
+        self.setWindowTitle("Kettle on-screen pad layout")
+        self.resize(1240, 720)
+
+        # A stub pad: editing must not create a uinput device, or the editor would hide the very
+        # pad it is editing (real_gamepads() would see it).
+        self.surface = PadSurface(None, mode=mode)
+        self.surface.editor = self       # PadSurface uses this to route drags to nudge()
+
+        # The two layouts are separate files/keys, so the editor has to say which one it edits.
+        self.mode_picker = QComboBox()
+        for label, value in (("Undocked", "compact"), ("Docked", "full")):
+            self.mode_picker.addItem(label, value)
+        self.mode_picker.setCurrentIndex(0 if mode == "compact" else 1)
+        self.mode_picker.currentIndexChanged.connect(self._switch_mode)
+
+        self.picker = QComboBox()
+        for name in sorted(default_layout("compact")):
+            self.picker.addItem(name)
+        self.picker.currentTextChanged.connect(self._select)
+
+        self.status = QLabel("Drag a control to move it. Wheel resizes. Arrows nudge (Shift = fine).")
+
+        reset = QPushButton("Reset all")
+        reset.setToolTip("Clear the saved values for the layout being edited")
+        reset.clicked.connect(self._reset)
+        save = QPushButton("Save")
+        save.clicked.connect(self._save)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Layout:"))
+        bar.addWidget(self.mode_picker)
+        bar.addWidget(QLabel("Control:"))
+        bar.addWidget(self.picker)
+        bar.addWidget(reset)
+        bar.addWidget(save)
+        bar.addWidget(close)
+        bar.addStretch(1)
+
+        col = QVBoxLayout(self)
+        col.addLayout(bar)
+        col.addWidget(self.surface, 1)
+        col.addWidget(self.status)
+
+        # Pick up hand edits of the file, so an editor session and a manual edit do not fight.
+        self.watch = QFileSystemWatcher([CONFIG_DIR], self)
+        self.watch.directoryChanged.connect(self._external_change)
+
+    def _external_change(self, _path):
+        reload_layout()
+        self.surface.build()
+        self.status.setText("picked up an external change to the layout file")
+
+    def _switch_mode(self, _idx):
+        self.mode = self.mode_picker.currentData()
+        self.surface.set_mode(self.mode)
+        self.status.setText("editing the %s layout" % self.mode)
+
+    def _select(self, name):
+        self.surface.selected = name
+        self.surface.update()
+
+    def _reset(self):
+        STORE.pop(self.mode, None)
+        self.surface.build()
+        self.status.setText("reset to the built-in layout (not saved yet)")
+
+    def _save(self):
+        try:
+            save_layout(STORE)
+            self.status.setText("saved to %s" % LAYOUT_PATH)
+        except OSError as ex:
+            self.status.setText("could not save: %r" % (ex,))
+
+    def keyPressEvent(self, ev):
+        name = self.picker.currentText()
+        step = self.STEP_FINE if ev.modifiers() & Qt.ShiftModifier else self.STEP
+        dx = dy = dw = 0.0
+        if ev.key() == Qt.Key_Left:
+            dx = -step
+        elif ev.key() == Qt.Key_Right:
+            dx = step
+        elif ev.key() == Qt.Key_Up:
+            dy = -step
+        elif ev.key() == Qt.Key_Down:
+            dy = step
+        elif ev.key() in (Qt.Key_Plus, Qt.Key_Equal):
+            dw = step
+        elif ev.key() == Qt.Key_Minus:
+            dw = -step
+        else:
+            super().keyPressEvent(ev)
+            return
+        self.surface.nudge(name, dx, dy, dw)
+        f = resolved_layout(self.mode)[name]
+        self.status.setText("%s  x=%.3f y=%.3f w=%.3f" % (name, f["x"], f["y"], f["w"]))
+
+
 class PadWindow(QWidget):
     def __init__(self, pad: VirtualPad):
         super().__init__()
         self.pad = pad
+        self.gamescope = False
         self.setWindowTitle("Kettle On-Screen Pad")
         # Frameless and non-activating, exactly as dockpad: the pad must never take focus from
         # the game or the window behind it.
@@ -516,6 +952,30 @@ class PadWindow(QWidget):
         self.surface = PadSurface(pad)
         self.surface.setParent(self)
         self.surface.resize(self.size())
+
+    def mark_gamescope_overlay(self):
+        """Ask gamescope to composite this above the game and give it pointer/touch.
+
+        STEAM_OVERLAY: steamcompmgr reads it into w->isOverlay, and an overlay is painted after
+        the focused window -- that is the whole "on top" mechanism.
+        STEAM_INPUT_FOCUS=2: pointer and touch route here while the keyboard stays with the game.
+        Both are plain X properties, so this works from Xwayland with no compositor change.
+        """
+        try:
+            wid = int(self.winId())
+        except Exception:
+            return False
+        ok = True
+        for prop, val in (("STEAM_OVERLAY", "1"), ("STEAM_INPUT_FOCUS", "2")):
+            r = subprocess.run(["xprop", "-id", str(wid), "-f", prop, "32c", "-set", prop, val],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ok = ok and r.returncode == 0
+        log("gamescope overlay props: %s" % ("set" if ok else "FAILED"))
+        return ok
+
+    def use_gamescope_overlay(self):
+        self.gamescope = self.mark_gamescope_overlay()
+        return self.gamescope
 
     def set_mode(self, mode):
         self.surface.set_mode(mode)
@@ -530,7 +990,9 @@ class PadWindow(QWidget):
         them here.
         """
         self.surface.resize(self.size())
-        self.setMask(self.surface.mask_region())
+        # Game Mode has no need to pass touches through: the game reads the uinput pad, and an
+        # input region would only interfere with the overlay owning pointer input.
+        self.setMask(QRegion() if self.gamescope else self.surface.mask_region())
 
     def resizeEvent(self, ev):
         self.surface.resize(self.size())
@@ -560,13 +1022,32 @@ FACE = {
 
 def main():
     app = QApplication(sys.argv)
+
+    # --edit opens the arrangement editor instead of the pad. It runs in Desktop Mode by hand, so
+    # it is a separate mode rather than something auto-started: a layout is set up once, and the
+    # pad itself has no business opening windows on a panel while a game is running.
+    if "--edit" in sys.argv:
+        editor = LayoutEditor()
+        editor.show()
+        sys.exit(app.exec())
     app.setQuitOnLastWindowClosed(False)
 
     pad = VirtualPad()
     window = PadWindow(pad)
     app.aboutToQuit.connect(pad.close)
 
-    state = {"visible": False, "pads": 0}
+    state = {"visible": False, "pads": 0, "mode": None}
+
+    def gamescope_mode():
+        """True when we are a client of gamescope (Game Mode), detected rather than assumed.
+
+        In Game Mode DISPLAY points at gamescope's Xwayland and gamescope's control socket is
+        present; in Desktop Mode it is KWin's Xwayland and it is not. Checking the socket means a
+        nested desktop session (also gamescope) is treated the same way as Game Mode, which is
+        what we want -- it has the same compositor.
+        """
+        return bool(glob.glob(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()),
+                                           "gamescope-[0-9]*")))
 
     def panels():
         """The internal panel, and an external display if one is attached."""
@@ -577,13 +1058,17 @@ def main():
                 internal = s
             elif name.startswith(("DP-", "HDMI-")):
                 external = s
+        # Under gamescope there is no DSI- screen: gamescope presents one X screen, and Qt calls
+        # it "gamescope". That single screen is the panel, so it is the one to draw on.
+        if internal is None and gamescope_mode():
+            internal = QGuiApplication.primaryScreen()
         return internal, external
 
     def sync():
         # A real pad outranks the on-screen one: hide and let go of the device, so nothing doubles
         # its input. It is checked every tick, not just at start, because a controller is usually
         # plugged in while the pad is already showing.
-        pads = real_gamepads()
+        pads = real_gamepads(pad.created_path)
         state["pads"] = len(pads)
         internal, external = panels()
         # Undocked is the case this exists for: a phone with no controller has no other way to play.
@@ -599,14 +1084,35 @@ def main():
             if not state["visible"]:
                 if not pad.open():
                     return
+                gs = gamescope_mode()
                 window.set_mode(mode)
                 window.setGeometry(screen.geometry())
                 window.showFullScreen()
+                # In Game Mode the properties have to be set while the window is mapped, and
+                # before it is relied on: they are what makes gamescope paint it above the game.
+                if gs and window.use_gamescope_overlay():
+                    window.gamescope = True
                 window.apply_input_region()
                 window.raise_()
                 state["visible"] = True
                 state["mode"] = mode
-                log(f"showing (no gamepad connected, {mode} layout)")
+                # Diagnostics must never be able to take the pad down, so this whole block is
+                # wrapped: a logging call that throws would otherwise stop the overlay for good.
+                try:
+                    wh = window.windowHandle()
+                    fmt = wh.format() if wh is not None else None
+                    alpha = fmt.alphaBufferSize() if fmt is not None else None
+                    log("geometry: screen=%dx%d window=%dx%d surface=%dx%d dpr=%.2f "
+                        "alphaBuffer=%s translucent=%s"
+                        % (screen.geometry().width(), screen.geometry().height(),
+                           window.width(), window.height(),
+                           window.surface.width(), window.surface.height(),
+                           window.devicePixelRatio(), alpha,
+                           window.testAttribute(Qt.WA_TranslucentBackground)))
+                except Exception as ex:
+                    log("geometry probe failed: %r" % (ex,))
+                log("showing (no gamepad connected, %s layout, %s)"
+                    % (mode, "gamescope overlay" if window.gamescope else "input region"))
                 return
             if window.screen() is not screen:
                 window.setGeometry(screen.geometry())
