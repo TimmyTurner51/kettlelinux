@@ -28,6 +28,7 @@ import decky
 import gyro
 import inotify
 import lights
+import onscreen
 import refresh
 import screens
 import system
@@ -455,6 +456,15 @@ class Plugin:
     async def buttons_set(self, side: str, target: str) -> dict:
         return await asyncio.to_thread(buttons.set_button, side, target)
 
+    async def onscreen_get(self) -> dict:
+        return await asyncio.to_thread(onscreen.get)
+
+    async def onscreen_set_enabled(self, on: bool) -> dict:
+        return await asyncio.to_thread(onscreen.set_enabled, on)
+
+    async def onscreen_set_rotation(self, rotation: str) -> dict:
+        return await asyncio.to_thread(onscreen.set_rotation, rotation)
+
     async def screens_get(self) -> dict:
         return screens.get()
 
@@ -500,7 +510,8 @@ class Plugin:
         led = await lights.get()
         motion = await gyro.get(quiet=True)
         return {"lights": bool(led.get("available") or led.get("power_available")), "gyro": motion["service"],
-                "screens": screens.available(), "buttons": buttons.available()}
+                "screens": screens.available(), "buttons": buttons.available(),
+                "pad": onscreen.available()}
 
     async def _main(self):
         try:

@@ -1,0 +1,155 @@
+#!/bin/bash
+# onscreen-pad-ctl: turn the on-screen pad on or off, and choose which way up it is.
+#
+# This is the one interface everything else uses -- a keybinding, a shell, and the Device Settings
+# tab in Steam's Quick Access Menu. Keeping the state in a small file rather than in systemd means
+# a settings UI only has to write a line, and the running pad picks it up within a tick instead of
+# being restarted (a restart is a flicker, and a window that can be lost in the middle of a game).
+#
+# Usage:
+#   onscreen-pad-ctl on|off|toggle     show or hide it, and remember the choice
+#   onscreen-pad-ctl rotate normal|flipped|cycle
+#   onscreen-pad-ctl status            key=value lines, for scripts and settings UIs
+set -u
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kettle"
+CONF="$CONF_DIR/onscreen-pad.conf"
+PAD=/usr/lib/kettle/onscreen-pad
+DESKTOP_UNIT=kettle-onscreen-pad.service
+GAMESCOPE_UNIT=kettle-onscreen-pad-gamescope.service
+
+mkdir -p "$CONF_DIR" 2>/dev/null
+
+get() {
+    # last value wins, so a file edited by hand with a duplicate line still behaves predictably
+    sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1
+}
+
+set_pref() {
+    local key=$1 value=$2 tmp
+    tmp=$(mktemp) || return 1
+    { grep -v "^${key}=" "$CONF" 2>/dev/null || true; printf '%s=%s\n' "$key" "$value"; } >"$tmp" \
+        && mv "$tmp" "$CONF"
+}
+
+enabled() {
+    local v
+    v=$(get enabled)
+    [ -z "$v" ] && v=1
+    [ "$v" = "1" ] && echo 1 || echo 0
+}
+
+rotation() {
+    local v
+    v=$(get rotation)
+    case "$v" in
+        flipped) echo flipped ;;
+        *) echo normal ;;
+    esac
+}
+
+# the unit belonging to the session that is running right now; empty if neither is up yet
+session_unit() {
+    if systemctl --user -q is-active gamescope-session.target 2>/dev/null; then
+        echo "$GAMESCOPE_UNIT"
+    elif systemctl --user -q is-active plasma-workspace.target 2>/dev/null; then
+        echo "$DESKTOP_UNIT"
+    fi
+}
+
+start_pad() {
+    local unit
+    unit=$(session_unit)
+    if [ -z "$unit" ]; then
+        # no session yet: the preference is enough, the enabled unit starts with the session
+        echo "no session running yet; it will appear when one starts" >&2
+        return 0
+    fi
+    systemctl --user start "$unit" 2>/dev/null
+}
+
+stop_pad() {
+    local unit pid
+    for unit in "$GAMESCOPE_UNIT" "$DESKTOP_UNIT"; do
+        systemctl --user stop "$unit" 2>/dev/null
+    done
+    # A copy started by hand (outside systemd) would otherwise outlive the stop.
+    for pid in $(pad_pids); do
+        kill "$pid" 2>/dev/null
+    done
+}
+
+# PIDs of the pad itself. Matching on the path alone is wrong twice over: this script's own name
+# starts with the same path, so a `status` call would report itself as running and a stop would
+# kill itself mid-command; and an open layout editor is not the pad and must not be killed.
+pad_pids() {
+    local pid cmd
+    for pid in $(pgrep -f "lib/kettle/onscreen-pad" 2>/dev/null); do
+        # A PID can be gone by the time it is inspected; skip it rather than treating an unreadable
+        # command line as a match (that reported the pad as running when nothing was).
+        [ -r "/proc/$pid/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+        [ -n "$cmd" ] || continue
+        case "$cmd" in
+            *onscreen-pad-ctl*|*--edit*) continue ;;
+        esac
+        echo "$pid"
+    done
+}
+
+running() {
+    [ -n "$(pad_pids)" ] && echo 1 || echo 0
+}
+
+case "${1:-}" in
+    on)
+        set_pref enabled 1
+        start_pad
+        ;;
+    off)
+        set_pref enabled 0
+        stop_pad
+        ;;
+    toggle)
+        if [ "$(enabled)" = "1" ]; then
+            set_pref enabled 0
+            stop_pad
+        else
+            set_pref enabled 1
+            start_pad
+        fi
+        ;;
+    rotate)
+        case "${2:-}" in
+            normal|flipped)
+                set_pref rotation "$2"
+                ;;
+            cycle)
+                if [ "$(rotation)" = "normal" ]; then
+                    set_pref rotation flipped
+                else
+                    set_pref rotation normal
+                fi
+                ;;
+            *)
+                echo "usage: $0 rotate normal|flipped|cycle" >&2
+                exit 2
+                ;;
+        esac
+        # no restart needed: the pad reloads this file within a tick
+        ;;
+    status)
+        echo "enabled=$(enabled)"
+        echo "rotation=$(rotation)"
+        echo "running=$(running)"
+        unit=$(session_unit)
+        echo "session=${unit:-none}"
+        ;;
+    ""|-h|--help|help)
+        sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        echo "usage: $0 on|off|toggle|rotate <normal|flipped|cycle>|status" >&2
+        exit 2
+        ;;
+esac

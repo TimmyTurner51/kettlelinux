@@ -115,6 +115,37 @@ def save_layout(data):
 
 STORE = load_layout()
 
+# Runtime preferences, kept apart from the layout: these are things a user flips during a game
+# (on/off, which way up), while the layout is set up once. A plain key=value file so it can be
+# written from a shell, the CLI, or a settings UI without everyone needing a JSON library.
+PREFS_PATH = os.path.join(CONFIG_DIR, "onscreen-pad.conf")
+PREFS = {}
+
+
+def load_prefs():
+    """Read the preferences file, tolerating anything. Unknown keys are kept but unused."""
+    prefs = {"enabled": "1", "rotation": "normal"}
+    try:
+        with open(PREFS_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                prefs[key.strip()] = val.strip()
+    except FileNotFoundError:
+        pass
+    except OSError as ex:
+        sys.stderr.write("onscreen-pad: prefs unreadable (%r), using defaults\n" % (ex,))
+    if prefs.get("rotation") not in ("normal", "flipped"):
+        prefs["rotation"] = "normal"
+    if prefs.get("enabled") not in ("0", "1"):
+        prefs["enabled"] = "1"
+    return prefs
+
+
+PREFS = load_prefs()
+
 
 def reload_layout():
     global STORE
@@ -334,7 +365,15 @@ def real_gamepads(ours_path=None):
                 # synthetic leftover of this program: our emulated name, no phys at all
                 or (dev.phys == "" and dev.name.startswith(PAD_EMULATE_NAME))
             )
-            if is_pad and not ours:
+            # A virtual device is never the reason to hide the pad. Steam creates its own virtual
+            # gamepad ("Steam Virtual Gamepad", uinput) for games that use Steam Input, and our
+            # own device is uinput too; if those counted, the pad would vanish at the exact moment
+            # a game started -- the worst possible time, and it looked like the overlay crashing.
+            # A physically attached controller always has a real phys (usb-..., or a Bluetooth
+            # address), so "no phys, or a uinput phys" is a reliable test for synthetic.
+            phys = (dev.phys or "").lower()
+            virtual = phys == "" or "uinput" in phys
+            if is_pad and not ours and not virtual:
                 found.append(dev)
             else:
                 dev.close()
@@ -392,6 +431,10 @@ class PadSurface(QWidget):
         self.dim = 1.0 if mode == "full" else 0.72
         self.controls = []
         self.active = {}  # touch id -> Control
+        # Drawn 180 degrees round when the phone is held the other way up. One rigid transform:
+        # the painter is rotated for output and incoming points are flipped for input, so no
+        # control has to know about it and nothing can get half-rotated.
+        self.rotated = False
         # Editing mode. None means the surface is a live pad; an owning editor switches it into
         # a layout editor, where pointer input rearranges controls instead of pressing them.
         self.editor = None
@@ -433,6 +476,22 @@ class PadSurface(QWidget):
         w, h = max(self.width(), 1), max(self.height(), 1)
         self._built_for = (w, h)
         self.controls = self._layout(w, h, min(w, h))
+
+    def set_rotation(self, flipped):
+        if bool(flipped) != self.rotated:
+            self.rotated = flipped
+            self.build()
+            self.update()
+
+    def to_pad(self, p):
+        """Map a point from the window to layout space (its own inverse: the flip is 180 degrees).
+
+        Used on every incoming touch and mouse position, so hit testing stays in the coordinates
+        the layout is defined in while the user interacts with the rotated picture.
+        """
+        if not self.rotated:
+            return p
+        return QPointF(self.width() - p.x(), self.height() - p.y())
 
     def _ensure_layout(self):
         # Rebuilding rather than scaling a fixed layout: the panel's orientation can change under
@@ -492,14 +551,16 @@ class PadSurface(QWidget):
         """
         self._ensure_layout()
         region = QRegion()
+        w, h = self.width(), self.height()
         for ctl in self.controls:
+            # The region has to be in window coordinates, so when the pad is drawn flipped the
+            # boxes flip with it; the geometry itself stays as the layout defines it.
+            cx, cy = (w - ctl.cx, h - ctl.cy) if self.rotated else (ctl.cx, ctl.cy)
+            rect = QRect(int(cx - ctl.w / 2), int(cy - ctl.h / 2),
+                         int(ctl.w), int(ctl.h))
             if ctl.circle:
-                rect = QRect(int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
-                             int(ctl.w), int(ctl.h))
                 region = region.united(QRegion(rect, QRegion.Ellipse))
             else:
-                rect = QRect(int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
-                             int(ctl.w), int(ctl.h))
                 region = region.united(QRegion(rect))
         return region
 
@@ -559,12 +620,13 @@ class PadSurface(QWidget):
     def mousePressEvent(self, ev):
         if self.editor is None:
             return super().mousePressEvent(ev)
-        found = self._control_at(ev.position())
+        found = self._control_at(self.to_pad(ev.position()))
         if found is None:
             return
         self.selected = found.name
         self.editor.picker.setCurrentText(found.name)
-        self._drag = (found.name, ev.position(), resolved_layout(self.mode)[found.name]["x"],
+        self._drag = (found.name, self.to_pad(ev.position()),
+                      resolved_layout(self.mode)[found.name]["x"],
                       resolved_layout(self.mode)[found.name]["y"])
         self.update()
 
@@ -573,8 +635,11 @@ class PadSurface(QWidget):
             return super().mouseMoveEvent(ev)
         name, start_pt, x0, y0 = self._drag
         w, h = max(self.width(), 1), max(self.height(), 1)
-        dx = (ev.position().x() - start_pt.x()) / w
-        dy = (ev.position().y() - start_pt.y()) / h
+        # both ends are mapped into layout space, so a drag while flipped moves the control the
+        # way it looks like it should rather than the opposite way
+        here = self.to_pad(ev.position())
+        dx = (here.x() - start_pt.x()) / w
+        dy = (here.y() - start_pt.y()) / h
         # Absolute target from where the drag began, not accumulated deltas: accumulation drifts,
         # and it fights the clamp once the control reaches the edge.
         self.place(name, x0 + dx, y0 + dy)
@@ -609,6 +674,13 @@ class PadSurface(QWidget):
         self._ensure_layout()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if self.rotated:
+            # Rotate the whole drawing about the centre. Everything inside -- symbols, labels,
+            # stick travel -- is therefore correct for someone holding the phone the other way up,
+            # with no per-control special cases to get wrong.
+            p.translate(self.width() / 2.0, self.height() / 2.0)
+            p.rotate(180.0)
+            p.translate(-self.width() / 2.0, -self.height() / 2.0)
         # one opacity for the whole pad, so undocked the game shows through
         p.setOpacity(self.dim)
         m = min(self.width(), self.height())
@@ -792,20 +864,21 @@ class PadSurface(QWidget):
         if t in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
             if t == QEvent.TouchBegin:
                 for pt in ev.points():
-                    ctl = self._control_at(pt.position())
+                    ctl = self._control_at(self.to_pad(pt.position()))
                     if ctl is not None and ctl.touch_id is None:
                         ctl.touch_id = pt.id()
                         self.active[pt.id()] = ctl
-                        self._press(ctl, pt.position())
+                        self._press(ctl, self.to_pad(pt.position()))
             elif t == QEvent.TouchUpdate:
                 for pt in ev.points():
                     ctl = self.active.get(pt.id())
                     if ctl is None:
                         continue
+                    at = self.to_pad(pt.position())
                     if ctl.kind == "stick":
-                        self._stick_move(ctl, pt.position())
+                        self._stick_move(ctl, at)
                     elif ctl.kind == "dpad":
-                        self._dpad_move(ctl, pt.position())
+                        self._dpad_move(ctl, at)
             else:
                 for pt in ev.points():
                     ctl = self.active.pop(pt.id(), None)
@@ -843,6 +916,11 @@ class LayoutEditor(QWidget):
         # pad it is editing (real_gamepads() would see it).
         self.surface = PadSurface(None, mode=mode)
         self.surface.editor = self       # PadSurface uses this to route drags to nudge()
+        # Shown the way the pad is shown. A flipped pad is the same fractions, so an unrotated
+        # editor would have the arrangement mirrored: dragging left would place the control on
+        # the right in the game. Dragging is mapped back through to_pad(), so the direction stays
+        # the way it looks either way.
+        self.surface.set_rotation(PREFS.get("rotation") == "flipped")
 
         # The two layouts are separate files/keys, so the editor has to say which one it edits.
         self.mode_picker = QComboBox()
@@ -1043,11 +1121,51 @@ def main():
         sys.exit(app.exec())
     app.setQuitOnLastWindowClosed(False)
 
+    # Leaving it off before anything is created: no uinput device, no window, no flicker. The
+    # check in sync() then covers being switched off while it runs.
+    if PREFS.get("enabled") != "1":
+        log("disabled by preference, not starting")
+        sys.exit(0)
+
     pad = VirtualPad()
     window = PadWindow(pad)
     app.aboutToQuit.connect(pad.close)
 
-    state = {"visible": False, "pads": 0, "mode": None}
+    # Applies a fresh PREFS to the live window. Called at startup and whenever the file changes,
+    # so a toggle or a rotation takes effect within a tick instead of needing a restart -- a
+    # restart is a visible flicker, and worse, it is a window that can be lost mid-game.
+    def apply_prefs():
+        window.surface.set_rotation(PREFS.get("rotation") == "flipped")
+        window.apply_input_region()
+
+    apply_prefs()
+
+    state = {"visible": False, "pads": 0, "mode": None, "prefs_mtime": None}
+
+    def prefs_stamp():
+        try:
+            return os.stat(PREFS_PATH).st_mtime_ns
+        except OSError:
+            return None
+
+    def refresh_prefs():
+        """Re-read the prefs when the file changes, and act on 'off'."""
+        global PREFS
+        stamp = prefs_stamp()
+        if stamp == state["prefs_mtime"]:
+            return
+        state["prefs_mtime"] = stamp
+        before = PREFS
+        PREFS = load_prefs()
+        if PREFS != before:
+            log("prefs: enabled=%s rotation=%s" % (PREFS["enabled"], PREFS["rotation"]))
+            apply_prefs()
+        if PREFS["enabled"] != "1":
+            # Exit rather than hide: the units are enabled globally, so a hidden-but-running
+            # process would come back on the next restart and argue with the user's choice.
+            # Restart=on-failure means a clean exit is respected.
+            log("disabled by preference, exiting")
+            app.quit()
 
     def gamescope_mode():
         """True when we are a client of gamescope (Game Mode), detected rather than assumed.
@@ -1076,6 +1194,10 @@ def main():
         return internal, external
 
     def sync():
+        if PREFS["enabled"] != "1":
+            refresh_prefs()
+            return
+        refresh_prefs()
         # A real pad outranks the on-screen one: hide and let go of the device, so nothing doubles
         # its input. It is checked every tick, not just at start, because a controller is usually
         # plugged in while the pad is already showing.
@@ -1096,7 +1218,11 @@ def main():
                 if not pad.open():
                     return
                 gs = gamescope_mode()
+                # set_mode() rebuilds the layout but the rotation is a property of the whole
+                # surface, so it survives; re-asserted anyway because this is the one path that
+                # can be entered after a session change.
                 window.set_mode(mode)
+                apply_prefs()
                 window.setGeometry(screen.geometry())
                 window.showFullScreen()
                 # In Game Mode the properties have to be set while the window is mapped, and

@@ -225,12 +225,164 @@ def test_placement():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def test_prefs():
+    print("== prefs ==")
+    home = tempfile.mkdtemp()
+    try:
+        m = load_module(home)
+        check("defaults when the file is absent",
+              m.PREFS == {"enabled": "1", "rotation": "normal"}, str(m.PREFS))
+
+        d = Path(home) / ".config" / "kettle"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "onscreen-pad.conf").write_text("enabled=0\nrotation=flipped\n")
+        m = load_module(home)
+        check("values are read", m.PREFS["enabled"] == "0" and m.PREFS["rotation"] == "flipped",
+              str(m.PREFS))
+
+        # garbage must not disable the pad or leave it in a state nobody chose
+        (d / "onscreen-pad.conf").write_text("rotation=sideways\nenabled=maybe\n# comment\n")
+        m = load_module(home)
+        check("an unknown rotation falls back to normal", m.PREFS["rotation"] == "normal",
+              m.PREFS["rotation"])
+        check("an unknown enabled falls back to on", m.PREFS["enabled"] == "1",
+              m.PREFS["enabled"])
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_rotation_math():
+    print("== rotation ==")
+    home = tempfile.mkdtemp()
+    try:
+        m = load_module(home)
+
+        class Vec:
+            """The little of QPointF that to_pad() and the layout need."""
+
+            def __init__(self, x=0.0, y=0.0):
+                if hasattr(x, "x"):
+                    self._x, self._y = float(x.x()), float(x.y())
+                else:
+                    self._x, self._y = float(x), float(y)
+
+            def x(self):
+                return self._x
+
+            def y(self):
+                return self._y
+
+        # to_pad() builds QPointF from the module globals, so substituting the stub is enough
+        m.QPointF = Vec
+
+        class Surf:
+            rotated = False
+
+            def width(self):
+                return 2480
+
+            def height(self):
+                return 1116
+
+        s = Surf()
+        p = Vec(100.0, 200.0)
+
+        # unrotated: identity
+        s.rotated = False
+        got = m.PadSurface.to_pad(s, p)
+        check("no rotation leaves the point alone", got is p)
+
+        # rotated: mirrored through the centre
+        s.rotated = True
+        got = m.PadSurface.to_pad(s, p)
+        check("rotation mirrors x", abs(got.x() - 2380.0) < 1e-9, str((got.x(), got.y())))
+        check("rotation mirrors y", abs(got.y() - 916.0) < 1e-9, str((got.x(), got.y())))
+
+        # its own inverse, or a rotated touch would land somewhere other than it looks
+        back = m.PadSurface.to_pad(s, got)
+        check("rotation is its own inverse",
+              abs(back.x() - 100.0) < 1e-9 and abs(back.y() - 200.0) < 1e-9,
+              str((back.x(), back.y())))
+
+        # the four corners map onto each other and stay on the panel
+        ok = True
+        for cx, cy in ((0.0, 0.0), (2480.0, 0.0), (0.0, 1116.0), (2480.0, 1116.0)):
+            r = m.PadSurface.to_pad(s, Vec(cx, cy))
+            if not (0.0 <= r.x() <= 2480.0 and 0.0 <= r.y() <= 1116.0):
+                ok = False
+        check("every corner stays on the panel when rotated", ok)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_detection():
+    print("== what may hide the pad ==")
+    home = tempfile.mkdtemp()
+    try:
+        m = load_module(home)
+        e = m.e
+        e.EV_KEY = 1
+        e.BTN_SOUTH = 304
+        e.BTN_A = 304
+
+        class FakeDev:
+            def __init__(self, path, name, phys, keys=(304,)):
+                self.path = path
+                self.name = name
+                self.phys = phys
+                self._keys = list(keys)
+
+            def capabilities(self, verbose=False, absinfo=False):
+                return {1: self._keys}
+
+            def close(self):
+                pass
+
+        devs = [
+            # a cable-connected controller: the case that should hide the pad
+            FakeDev("/dev/input/event1", "Xbox Wireless Controller",
+                    "usb-0000:01:00.0-1/input0"),
+            # a Bluetooth pad: phys is its address
+            FakeDev("/dev/input/event2", "8BitDo Pro 2", "11:22:33:44:55:66"),
+            # Steam's own virtual pad -- appears the moment a game uses Steam Input
+            FakeDev("/dev/input/event3", "Steam Virtual Gamepad",
+                    "Steam Virtual Gamepad (uinput)"),
+            # our own device
+            FakeDev("/dev/input/event4", "Microsoft X-Box 360 pad",
+                    "Kettle On-Screen Pad (uinput)"),
+            # a synthetic leftover with no phys at all
+            FakeDev("/dev/input/event5", "Microsoft X-Box 360 pad 0", ""),
+            # not a pad at all
+            FakeDev("/dev/input/event6", "gpio-keys", "gpio-keys/input0", keys=[116]),
+        ]
+        by_path = {d.path: d for d in devs}
+        m.evdev.list_devices = lambda: list(by_path)
+        m.evdev.InputDevice = lambda path: by_path[path]
+
+        found = m.real_gamepads("/dev/input/event4")
+        names = sorted(d.name for d in found)
+        check("a wired controller counts", "Xbox Wireless Controller" in names, str(names))
+        check("a Bluetooth controller counts", "8BitDo Pro 2" in names, str(names))
+        check("Steam's virtual pad does NOT count", "Steam Virtual Gamepad" not in names, str(names))
+        check("our own device does NOT count",
+              "Microsoft X-Box 360 pad" not in names, str(names))
+        check("a synthetic leftover does NOT count",
+              "Microsoft X-Box 360 pad 0" not in names, str(names))
+        check("a keyboard does NOT count", "gpio-keys" not in names, str(names))
+        check("exactly the two physical pads", len(found) == 2, str(names))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     if not SRC.exists():
         print(f"selftest: cannot find {SRC}", file=sys.stderr)
         return 2
     test_layout_store()
     test_placement()
+    test_prefs()
+    test_rotation_math()
+    test_detection()
     print()
     if FAILURES:
         print(f"selftest: FAILED {len(FAILURES)}: {FAILURES}")
