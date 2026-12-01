@@ -1,0 +1,20 @@
+[Unit]
+Description=Enable cpufreq boost frequencies (Cortex-X3 3.36 GHz)
+Documentation=file:///usr/lib/kettle/device.conf
+# The 3.36 GHz OPP only exists because sm8550-nx729j.dts adds opp-3360000000 to
+# cpu7_opp_table. qcom-cpufreq-hw takes the voltage from the EPSS hardware LUT
+# and registers it as a BOOST frequency, and the global boost switch defaults to
+# 0 -- without this unit the prime core stays at 2,956,800 kHz, 12% below the
+# leading-version X3 clock.
+ConditionPathExists=/sys/devices/system/cpu/cpufreq/boost
+After=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo 1 > /sys/devices/system/cpu/cpufreq/boost'
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

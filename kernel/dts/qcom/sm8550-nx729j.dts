@@ -889,6 +889,33 @@
 	firmware-name = "qcom/sm8550/a740_zap.mbn";
 };
 
+/*
+ * Prime-core (Cortex-X3) top OPP.
+ *
+ * qcom-cpufreq-hw cross-validates the device-tree OPP table against the EPSS
+ * hardware LUT: it disables every DT OPP, then re-enables only the frequencies
+ * the hardware also advertises. The LUT on this handset exposes 3,360,000 kHz
+ * (the 8S Pro is the "leading version"), but sm8550.dtsi's cpu7 table stops at
+ * 3,187,200 kHz, so the top bin had no DT counterpart:
+ *
+ *     cpu cpu7: Voltage update failed freq=3360000
+ *     cpu cpu7: failed to update OPP for freq=3360000
+ *
+ * and the cluster ran at 2,956,800 kHz, 12% below its rated clock. The other
+ * two clusters matched spec exactly, which is what made this stand out.
+ *
+ * Voltage is deliberately NOT set here: with icc scaling enabled the driver
+ * takes it from the hardware LUT via dev_pm_opp_adjust_voltage(). Only opp-hz
+ * and the interconnect vote are needed, and that vote is identical for every
+ * entry from 2,841,600 kHz upward -- the table already saturates there.
+ */
+&cpu7_opp_table {
+	opp-3360000000 {
+		opp-hz = /bits/ 64 <3360000000>;
+		opp-peak-kBps = <(933000 * 16) (3686000 * 4) (1689600 * 32)>;
+	};
+};
+
 &i2c_master_hub_0 {
 	status = "okay";
 };
