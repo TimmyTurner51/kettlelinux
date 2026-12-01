@@ -13,13 +13,16 @@ The device announces itself as an Xbox 360 pad on purpose. SDL and Steam recogni
 its udev/evdev identity, so a device named after this project is a generic joystick at best and
 invisible at worst; the 360 ids are the ones every mapping database already has.
 
-It appears only while no real gamepad is connected AND the device is docked (an external display
-is attached). Undocked the panel is the screen the desktop is on, so a pad covering it would hide
-everything; docked it is a spare touch surface, which is what this turns it into.
+Undocked -- the case it exists for, since there is no other way to play a game on a phone -- the
+window is still the full panel but only its controls take input: setMask sets the Wayland input
+region to the controls themselves, and everything between them passes through to whatever is
+underneath. The layout is also compact, keeping the middle of the screen clear so the game is
+visible. Docked, the panel is a spare surface with nothing competing for it, so the layout is the
+larger one and the whole panel is usable.
 
-Scope: Desktop Mode (KWin). Game Mode is not covered yet -- gamescope only shows windows that
-carry a Steam app id, and it gives input to the focused window, so sitting over Steam's own UI
-needs more than this window can do by itself.
+Scope: compositors that honour the input region (KWin: Desktop Mode, and Game Mode's nested
+desktop). A game running as a gamescope client in Game Mode is NOT covered: gamescope shows the
+focused window and gives input to it, so an overlay there needs gamescope-side support.
 """
 import os
 import sys
@@ -27,8 +30,8 @@ import time
 
 import evdev
 from evdev import UInput, ecodes as e
-from PySide6.QtCore import QEvent, QTimer, Qt, QPointF
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
+from PySide6.QtCore import QEvent, QRect, QTimer, Qt, QPointF
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
 # The pad's own name, so it is never mistaken for the physical pad whose absence is the whole
@@ -208,9 +211,13 @@ class PadSurface(QWidget):
     widget-level touch delivery is easier to get wrong than this.
     """
 
-    def __init__(self, pad: VirtualPad):
+    def __init__(self, pad: VirtualPad, mode="full"):
         super().__init__()
         self.pad = pad
+        self.mode = mode
+        # Undocked the game shows through: the controls are drawn dimmer so they read as an
+        # overlay rather than a screen of their own.
+        self.dim = 1.0 if mode == "full" else 0.72
         self.controls = []
         self.active = {}  # touch id -> Control
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
@@ -224,8 +231,35 @@ class PadSurface(QWidget):
         w, h = max(self.width(), 1), max(self.height(), 1)
         self._built_for = (w, h)
         m = min(w, h)
-        pad_r = m * 0.30          # D-pad and face-button circles
-        btn_r = m * 0.105         # one face button
+        if self.mode == "compact":
+            self._build_compact(w, h, m)
+        else:
+            self._build_full(w, h, m)
+
+    def _build_compact(self, w, h, m):
+        """Undocked: the panel is the game's screen, so the controls hug the edges and the middle
+        stays clear. Both thumb clusters are stacked down each side -- stick over D-pad and face
+        buttons -- which is where the thumbs already rest holding the phone."""
+        stick_r = m * 0.15
+        pad_r = m * 0.11
+        key_w, key_h = m * 0.12, m * 0.07
+        c = [
+            Control("lstick", "", "stick", w * 0.16, h * 0.58, stick_r, stick_r, circle=True),
+            Control("dpad", "", "dpad", w * 0.16, h * 0.88, pad_r, pad_r, circle=True),
+            Control("rstick", "", "stick", w * 0.84, h * 0.58, stick_r, stick_r, circle=True),
+            Control("face", "", "face", w * 0.84, h * 0.88, pad_r, pad_r, circle=True),
+            Control("L1", "L1", "button", w * 0.07, h * 0.08, key_w, key_h),
+            Control("L2", "L2", "trigger", w * 0.23, h * 0.08, key_w, key_h),
+            Control("R1", "R1", "button", w * 0.93, h * 0.08, key_w, key_h),
+            Control("R2", "R2", "trigger", w * 0.77, h * 0.08, key_w, key_h),
+            Control("select", "SEL", "button", w * 0.42, h * 0.08, key_w * 0.8, key_h),
+            Control("start", "STA", "button", w * 0.58, h * 0.08, key_w * 0.8, key_h),
+            Control("guide", "\u25cf", "button", w * 0.50, h * 0.94, key_w * 0.6, key_h * 0.9),
+        ]
+        self.controls = c
+
+    def _build_full(self, w, h, m):
+        pad_r = m * 0.30
         stick_r = m * 0.26
         key_w, key_h = m * 0.16, m * 0.10
 
@@ -256,6 +290,32 @@ class PadSurface(QWidget):
         if getattr(self, "_built_for", None) != (self.width(), self.height()):
             self.build()
 
+    def mask_region(self):
+        """The input region: the controls and nothing else.
+
+        QWindow::setMask is documented as "a hint ... that the application does not want to
+        receive mouse or touch input outside the given region", so the gaps between the controls
+        pass touches through to whatever is underneath instead of swallowing them.
+        """
+        self._ensure_layout()
+        region = QRegion()
+        for ctl in self.controls:
+            if ctl.circle:
+                rect = QRect(int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
+                             int(ctl.w), int(ctl.h))
+                region = region.united(QRegion(rect, QRegion.Ellipse))
+            else:
+                rect = QRect(int(ctl.cx - ctl.w / 2), int(ctl.cy - ctl.h / 2),
+                             int(ctl.w), int(ctl.h))
+                region = region.united(QRegion(rect))
+        return region
+
+    def set_mode(self, mode):
+        if mode != self.mode:
+            self.mode = mode
+            self.dim = 1.0 if mode == "full" else 0.72
+            self.build()
+
     def resizeEvent(self, ev):
         self.build()
         super().resizeEvent(ev)
@@ -273,6 +333,8 @@ class PadSurface(QWidget):
         self._ensure_layout()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        # one opacity for the whole pad, so undocked the game shows through
+        p.setOpacity(self.dim)
         m = min(self.width(), self.height())
 
         for ctl in self.controls:
@@ -455,8 +517,24 @@ class PadWindow(QWidget):
         self.surface.setParent(self)
         self.surface.resize(self.size())
 
+    def set_mode(self, mode):
+        self.surface.set_mode(mode)
+        self.apply_input_region()
+
+    def apply_input_region(self):
+        """Only the controls take input; the gaps pass through to whatever is underneath.
+
+        Without this an undocked pad would swallow every touch on a screen that is also the
+        only screen, and nothing behind it could be reached. QWindow::setMask is the documented
+        input-region hint, so the window manager drops touches outside it rather than delivering
+        them here.
+        """
+        self.surface.resize(self.size())
+        self.setMask(self.surface.mask_region())
+
     def resizeEvent(self, ev):
         self.surface.resize(self.size())
+        self.apply_input_region()
         super().resizeEvent(ev)
 
 
@@ -508,26 +586,36 @@ def main():
         pads = real_gamepads()
         state["pads"] = len(pads)
         internal, external = panels()
-        # Undocked, the panel IS the screen the desktop is on: covering it with a pad would hide
-        # everything and leave no way to use the device. The pad is for the docked case, where the
-        # panel is a spare touch surface and the real screen is elsewhere -- the same condition
-        # dockpad works under.
-        want = len(pads) == 0 and internal is not None and external is not None
+        # Undocked is the case this exists for: a phone with no controller has no other way to play.
+        # The window is the whole panel, but only the controls take input (apply_input_region), so
+        # the screen is not blocked -- it is mostly see-through with live controls at the edges.
+        # Docked it takes the larger layout, because the panel is then a spare surface nobody else
+        # is using.
+        want = len(pads) == 0 and internal is not None
         screen = internal
+        mode = "compact" if external is None else "full"
 
         if want and screen is not None:
             if not state["visible"]:
                 if not pad.open():
                     return
+                window.set_mode(mode)
                 window.setGeometry(screen.geometry())
                 window.showFullScreen()
+                window.apply_input_region()
                 window.raise_()
                 state["visible"] = True
-                log("showing (no gamepad connected)")
+                state["mode"] = mode
+                log(f"showing (no gamepad connected, {mode} layout)")
                 return
             if window.screen() is not screen:
                 window.setGeometry(screen.geometry())
                 window.showFullScreen()
+            # dock/undock while it is up: the layout and the input region both have to follow
+            if state.get("mode") != mode:
+                window.set_mode(mode)
+                state["mode"] = mode
+                log(f"layout -> {mode}")
             return
 
         if state["visible"]:
@@ -536,8 +624,8 @@ def main():
             state["visible"] = False
             if pads:
                 log("hidden (gamepad connected)")
-            elif internal is None or external is None:
-                log("hidden (not docked: the panel is the screen in use)")
+            elif internal is None:
+                log("hidden (no internal panel)")
 
     timer = QTimer()
     timer.timeout.connect(sync)

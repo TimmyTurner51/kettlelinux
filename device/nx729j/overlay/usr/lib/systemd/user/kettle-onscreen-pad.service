@@ -1,17 +1,16 @@
 [Unit]
 Description=Kettle On-Screen Pad (the phone's panel as a gamepad when no controller is attached)
-# Desktop Mode only: in Game Mode gamescope owns the panel, and it only shows windows carrying a
-# Steam app id, so this window would never appear there. PartOf (not just After) so it stops with
-# the workspace instead of being left drawing on a dead one.
+# Desktop Mode only. A game running as a gamescope client in Game Mode is not covered: gamescope
+# shows the focused window and gives input to it, so an overlay there needs gamescope-side support.
 PartOf=plasma-workspace.target
 After=plasma-workspace.target
-# it needs the input stack and a compositor to put a window on
 After=plasma-kwin_wayland.service
 
 [Service]
-# The script decides when to act: it shows itself only while no real gamepad is enumerated AND the
-# device is docked, and drops its uinput device again otherwise. Undocked the panel is the screen
-# in use, so a pad over it would hide the desktop entirely.
+# The script decides when to act: it shows itself only while no real gamepad is enumerated.
+# The window covers the panel but only the controls take input (setMask sets the Wayland input
+# region), so undocked the gaps pass touches through to whatever is underneath instead of
+# swallowing them -- that is what makes it usable on the only screen the device has.
 ExecStart=/usr/lib/kettle/onscreen-pad
 Restart=on-failure
 RestartSec=2
