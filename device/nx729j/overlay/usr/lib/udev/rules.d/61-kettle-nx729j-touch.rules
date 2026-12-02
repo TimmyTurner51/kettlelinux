@@ -1,6 +1,8 @@
 # The RedMagic 8S Pro's touchscreen (Goodix GT9916, goodix-berlin-spi) reports in the panel's own
-# portrait orientation, but gamescope turns the panel to landscape (--force-orientation left) and
+# portrait orientation, but gamescope turns the panel to landscape (--force-orientation right) and
 # passes touches on unrotated: a tap on the right edge landed on the bottom of the screen. Rotate
-# them with the screen (x = 1 - y, y = x), as the Thor's quirk does.
+# them with the screen (x = y, y = 1 - x), as the Thor's quirk does.
+# The matrix has to match the orientation: "left" was 0 -1 1 1 0 0 and the two are 180 degrees
+# apart, so a phone held the other way round needs this one.
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Goodix Berlin Capacitive TouchScreen", \
-  ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 -1 1 1 0 0"
+  ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 1 0 -1 0 1"

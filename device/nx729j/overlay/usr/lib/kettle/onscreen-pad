@@ -55,6 +55,7 @@ no business opening windows on the panel while a game is running.
 import glob
 import os
 import subprocess
+import time
 import sys
 
 import evdev
@@ -435,6 +436,12 @@ class PadSurface(QWidget):
         # the painter is rotated for output and incoming points are flipped for input, so no
         # control has to know about it and nothing can get half-rotated.
         self.rotated = False
+        # Diagnostics: gamescope's touch forwarding is the one thing here that cannot be checked
+        # by reading code, so the pad says what it is actually sent. Bounded: only when the
+        # number of fingers changes, or once a second.
+        self._touch_n = -1
+        self._touch_at = 0.0
+        self._reach = [0, 0]
         # Editing mode. None means the surface is a live pad; an owning editor switches it into
         # a layout editor, where pointer input rearranges controls instead of pressing them.
         self.editor = None
@@ -476,6 +483,41 @@ class PadSurface(QWidget):
         w, h = max(self.width(), 1), max(self.height(), 1)
         self._built_for = (w, h)
         self.controls = self._layout(w, h, min(w, h))
+
+    def _forget(self, tids):
+        """End these touch points: release whatever they hold and drop the mapping."""
+        for tid in list(tids):
+            ctl = self.active.pop(tid, None)
+            if ctl is not None:
+                self._release(ctl)
+
+    def _claim(self, ctl, tid, at):
+        """Give a control to a touch point, taking it over if an earlier gesture never released it.
+
+        Refusing a control whose touch_id was set (as this did) turned one missed release into a
+        permanently dead stick: the old id was still recorded, so every later finger was ignored.
+        Taking it over instead means the worst case is one wrong frame, not a useless control.
+        """
+        if ctl.touch_id is not None and ctl.touch_id != tid:
+            self._forget([ctl.touch_id])
+        ctl.touch_id = tid
+        self.active[tid] = ctl
+        self._press(ctl, at)
+
+    def _trace_touch(self, kind, pts):
+        n = len(pts)
+        now = time.monotonic()
+        if n == self._touch_n and now - self._touch_at < 1.0:
+            return
+        self._touch_n, self._touch_at = n, now
+        sample = [("id%d" % p.id(), int(p.position().x()), int(p.position().y())) for p in pts[:4]]
+        for p in pts:
+            self._reach[0] = max(self._reach[0], int(p.position().x()))
+            self._reach[1] = max(self._reach[1], int(p.position().y()))
+        # The reach is the answer to "is touch in output pixels or clamped to the X screen?":
+        # on a 1920x1080 X screen, a coordinate past 1920 can only be output space.
+        log("touch %s: %d point(s) %s reach=%dx%d window=%dx%d"
+            % (kind, n, sample, self._reach[0], self._reach[1], self.width(), self.height()))
 
     def set_rotation(self, flipped):
         if bool(flipped) != self.rotated:
@@ -619,6 +661,13 @@ class PadSurface(QWidget):
     # events. Keeping the two paths apart makes that impossible by construction.
     def mousePressEvent(self, ev):
         if self.editor is None:
+            # Reaching here in Game Mode means the compositor sent a mouse, not touch points --
+            # which is exactly what "no multitouch" looks like from inside the pad.
+            now = time.monotonic()
+            if now - self._touch_at >= 1.0:
+                self._touch_at = now
+                log("mouse press at %d,%d (not a touch point)"
+                    % (int(ev.position().x()), int(ev.position().y())))
             return super().mousePressEvent(ev)
         found = self._control_at(self.to_pad(ev.position()))
         if found is None:
@@ -802,6 +851,11 @@ class PadSurface(QWidget):
         ctl.pending = False
         ctl.hot = set()
         ctl.touch_id = None
+        # The knob springs home only while !held, so a control left held stayed deflected for
+        # good. Clearing it here makes the drawn state independent of the bookkeeping: whatever
+        # route got us here, the stick is centred when this returns.
+        ctl.kx = ctl.ky = 0.0
+        ctl.origin = QPointF(ctl.cx, ctl.cy)
         self._animate()
         if ctl.kind == "button":
             self.pad.key(BTN[ctl.name], False)
@@ -862,33 +916,43 @@ class PadSurface(QWidget):
     def event(self, ev):
         t = ev.type()
         if t in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
-            if t == QEvent.TouchBegin:
-                for pt in ev.points():
-                    ctl = self._control_at(self.to_pad(pt.position()))
-                    if ctl is not None and ctl.touch_id is None:
-                        ctl.touch_id = pt.id()
-                        self.active[pt.id()] = ctl
-                        self._press(ctl, self.to_pad(pt.position()))
-            elif t == QEvent.TouchUpdate:
-                for pt in ev.points():
-                    ctl = self.active.get(pt.id())
-                    if ctl is None:
+            self._trace_touch({QEvent.TouchBegin: "begin", QEvent.TouchUpdate: "update",
+                               QEvent.TouchEnd: "end", QEvent.TouchCancel: "cancel"}[t], ev.points())
+            pts = list(ev.points())
+            live = {pt.id() for pt in pts}
+            if t == QEvent.TouchCancel:
+                # points() can be empty on a cancel, and a cancel means the whole gesture is gone,
+                # so end all of it rather than whatever the event happened to list.
+                self._forget(list(self.active))
+                ev.accept()
+                return True
+            if t == QEvent.TouchEnd:
+                # These are the points that ended. If a platform sends none at all, "everything"
+                # is the only reading that can leave nothing stuck.
+                self._forget(live if live else list(self.active))
+                ev.accept()
+                return True
+            for pt in pts:
+                at = self.to_pad(pt.position())
+                ctl = self.active.get(pt.id())
+                if ctl is None:
+                    # Qt puts only the FIRST point of a gesture in TouchBegin, so a second thumb
+                    # arrives here; it used to be dropped, which is why two sticks could not be
+                    # used at once.
+                    found = self._control_at(at)
+                    if found is None:
                         continue
-                    at = self.to_pad(pt.position())
-                    if ctl.kind == "stick":
-                        self._stick_move(ctl, at)
-                    elif ctl.kind == "dpad":
-                        self._dpad_move(ctl, at)
-            else:
-                for pt in ev.points():
-                    ctl = self.active.pop(pt.id(), None)
-                    if ctl is None:
-                        continue
-                    if ctl.kind == "face" and t == QEvent.TouchEnd:
-                        # a face button is pressed by the quadrant the finger lands in and
-                        # released with the finger, so nothing extra to do here
-                        pass
-                    self._release(ctl)
+                    self._claim(found, pt.id(), at)
+                    ctl = found
+                if ctl.kind == "stick":
+                    self._stick_move(ctl, at)
+                elif ctl.kind == "dpad":
+                    self._dpad_move(ctl, at)
+            # A finger that is not in this event is not on the screen. Releasing from the live set
+            # rather than only from the event's release list is what makes a missed release
+            # self-correct: two thumbs rotating both sticks and letting go left the left one held
+            # for good, because nothing ever told the pad that its point had gone.
+            self._forget([tid for tid in list(self.active) if tid not in live])
             ev.accept()
             return True
         return super().event(ev)
@@ -1013,6 +1077,36 @@ class LayoutEditor(QWidget):
         self.status.setText("%s  x=%.3f y=%.3f w=%.3f" % (name, f["x"], f["y"], f["w"]))
 
 
+def panel_native():
+    """The internal panel's own mode as (wide, tall), or None.
+
+    In Game Mode gamescope composites overlay windows in the OUTPUT's pixels, while the X screen
+    is the focused app's mode -- and gamescope hands Xwayland whatever that app asks for, so it
+    can be 1920x1080 on a 2480x1116 panel. Sizing the overlay to the X screen therefore leaves it
+    inset rather than scaled up (measured on the device: the pad covered 77% of the width). The
+    panel's own mode is what the overlay has to fill.
+    """
+    best = None
+    for path in glob.glob("/sys/class/drm/card*-DSI-*/modes"):
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.strip().split("x")
+                    if len(parts) != 2:
+                        continue
+                    try:
+                        w, h = int(parts[0]), int(parts[1])
+                    except ValueError:
+                        continue
+                    if best is None or w * h > best[0] * best[1]:
+                        best = (w, h)
+        except OSError:
+            continue
+    if best is None:
+        return None
+    return (max(best), min(best))
+
+
 class PadWindow(QWidget):
     def __init__(self, pad: VirtualPad):
         super().__init__()
@@ -1065,6 +1159,26 @@ class PadWindow(QWidget):
     def use_gamescope_overlay(self):
         self.gamescope = self.mark_gamescope_overlay()
         return self.gamescope
+
+    def fit(self, screen):
+        """Fill the space this window is composited in, and say which size that was.
+
+        showFullScreen() would clamp it to the X screen, which in Game Mode is not the output.
+        """
+        geo = screen.geometry()
+        native = panel_native() if self.gamescope else None
+        if native and native[0] > geo.width():
+            w, h = native
+            if self.width() != w or self.height() != h:
+                self.setGeometry(0, 0, w, h)
+            if not self.isVisible():
+                self.show()
+            return (w, h)
+        if self.width() != geo.width() or self.height() != geo.height():
+            self.setGeometry(geo)
+        if not self.isVisible():
+            self.showFullScreen()
+        return (geo.width(), geo.height())
 
     def set_mode(self, mode):
         self.surface.set_mode(mode)
@@ -1217,18 +1331,22 @@ def main():
             if not state["visible"]:
                 if not pad.open():
                     return
-                gs = gamescope_mode()
                 # set_mode() rebuilds the layout but the rotation is a property of the whole
                 # surface, so it survives; re-asserted anyway because this is the one path that
                 # can be entered after a session change.
                 window.set_mode(mode)
                 apply_prefs()
-                window.setGeometry(screen.geometry())
-                window.showFullScreen()
-                # In Game Mode the properties have to be set while the window is mapped, and
-                # before it is relied on: they are what makes gamescope paint it above the game.
-                if gs and window.use_gamescope_overlay():
-                    window.gamescope = True
+                # Whether the pad should fill the output or the X screen depends on being an
+                # overlay, so that is assumed while it is mapped and confirmed right after: the
+                # properties have to be set on a mapped window, and they are what makes gamescope
+                # paint this above the game.
+                gs = gamescope_mode()
+                window.gamescope = gs
+                used = window.fit(screen)
+                if gs and not window.use_gamescope_overlay():
+                    # Not an overlay after all: the X screen is the only space it can fill.
+                    window.gamescope = False
+                    used = window.fit(screen)
                 window.apply_input_region()
                 window.raise_()
                 state["visible"] = True
@@ -1239,9 +1357,10 @@ def main():
                     wh = window.windowHandle()
                     fmt = wh.format() if wh is not None else None
                     alpha = fmt.alphaBufferSize() if fmt is not None else None
-                    log("geometry: screen=%dx%d window=%dx%d surface=%dx%d dpr=%.2f "
+                    log("geometry: screen=%dx%d output=%dx%d window=%dx%d surface=%dx%d dpr=%.2f "
                         "alphaBuffer=%s translucent=%s"
                         % (screen.geometry().width(), screen.geometry().height(),
+                           used[0], used[1],
                            window.width(), window.height(),
                            window.surface.width(), window.surface.height(),
                            window.devicePixelRatio(), alpha,
@@ -1256,7 +1375,8 @@ def main():
             # panel's own mode) and a game (whatever the game asked for). A window left at the
             # old size is a pad with controls off the panel, or a strip along an edge with none.
             geo = screen.geometry()
-            target = (geo.width(), geo.height())
+            native = panel_native() if window.gamescope else None
+            target = native if (native and native[0] > geo.width()) else (geo.width(), geo.height())
             mismatched = (window.screen() is not screen
                           or abs(window.width() - target[0]) > 1
                           or abs(window.height() - target[1]) > 1)
@@ -1268,8 +1388,7 @@ def main():
                 if window.screen() is screen:
                     log("screen resized: %dx%d -> %dx%d"
                         % (window.width(), window.height(), target[0], target[1]))
-                window.setGeometry(geo)
-                window.showFullScreen()
+                window.fit(screen)
                 window.apply_input_region()
             elif not mismatched:
                 state["resize_try"] = None

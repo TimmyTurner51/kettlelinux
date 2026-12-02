@@ -374,6 +374,76 @@ def test_detection():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def test_touch_release():
+    """The reported bug: both sticks at once, rotated, released -> the left one dead and drawn off-centre.
+
+    Cause: the knob only springs home while !held, and a control whose touch_id was still set was
+    skipped when a new finger arrived. One missed release therefore pinned the knob out AND made
+    the control refuse every later touch. These checks pin the behaviour that fixes it.
+    """
+    print("== touch release ==")
+    home = tempfile.mkdtemp()
+    try:
+        m = load_module(home)
+
+        def surface():
+            s = object.__new__(m.PadSurface)
+            s.active = {}
+            s.pad = MagicMock()
+            s.update = lambda: None
+            s._anim = MagicMock()
+            s._anim.isActive = lambda: False
+            left = m.Control("lstick", "L", "button", 100.0, 100.0, 200.0, 200.0, circle=True)
+            right = m.Control("rstick", "R", "button", 800.0, 100.0, 200.0, 200.0, circle=True)
+            left.name, right.name = "start", "select"   # names BTN knows, so _press/_release are simple
+            s.controls = [left, right]
+            return s, left, right
+
+        # ---- two fingers down, then one of them vanishes from the live point set
+        s, left, right = surface()
+        s._claim(left, 10, None)
+        s._claim(right, 11, None)
+        check("both controls are held", left.touch_id == 10 and right.touch_id == 11)
+        left.kx, left.ky = 1.0, -0.5
+
+        live = {11}   # id 10 is simply not in the event any more: a release that never arrived
+        s._forget([tid for tid in list(s.active) if tid not in live])
+        check("a point missing from the event releases its control", left.touch_id is None,
+              str(left.touch_id))
+        check("its knob is centred, not left deflected", left.kx == 0.0 and left.ky == 0.0,
+              f"{left.kx},{left.ky}")
+        check("it is no longer held", left.held is False)
+        check("the other control is untouched", right.touch_id == 11)
+
+        # ---- a control stuck from a previous interrupted gesture is taken over, not refused
+        s, left, right = surface()
+        left.touch_id = 99          # stale: nothing in this or any previous live set
+        left.held = True
+        left.kx = 0.8
+        s._claim(left, 12, None)
+        check("a stuck control accepts a new finger", left.touch_id == 12, str(left.touch_id))
+        check("taking it over is recorded once", len(s.active) == 1, str(s.active))
+        check("the stale mapping is dropped", 99 not in s.active)
+
+        # ---- a release listing both points ends both
+        s, left, right = surface()
+        s._claim(left, 20, None)
+        s._claim(right, 21, None)
+        s._forget({20, 21})
+        check("a two-point release ends both",
+              left.touch_id is None and right.touch_id is None and not s.active)
+
+        # ---- per-control animation state must not keep anything lit either
+        s, left, right = surface()
+        s._claim(left, 30, None)
+        left.hot = {"left"}
+        left.kx = 0.9
+        s._forget([30])
+        check("the release clears the per-button highlight", left.hot == set(), str(left.hot))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     if not SRC.exists():
         print(f"selftest: cannot find {SRC}", file=sys.stderr)
@@ -381,6 +451,7 @@ def main():
     test_layout_store()
     test_placement()
     test_prefs()
+    test_touch_release()
     test_rotation_math()
     test_detection()
     print()
